@@ -467,7 +467,7 @@ tr:hover td{background:var(--surface-soft);}
 // ระบบเช็คเวอร์ชันอัตโนมัติ — แก้ปัญหาเบราว์เซอร์บางเครื่อง (โดยเฉพาะมือถือ)
 // จำหน้าเว็บเก่าค้างไว้ไม่ยอมโหลดใหม่ แม้จะอัปเดตไฟล์บน GitHub แล้วก็ตาม
 // ทำงานทุกครั้งที่เปิดหน้า โดยไม่ต้องให้ใครกดล้างแคชเองอีกต่อไป
-const APP_VERSION = 'sst-build-20261217-51';
+const APP_VERSION = 'sst-build-20261217-52';
 (function checkForUpdate(){
   try{
     fetch(location.pathname + '?_cachebust=' + Date.now(), {cache:'no-store'})
@@ -3055,12 +3055,12 @@ function renderTab4(){
       ${list.length ? `<div class="table-wrap"><table class="report-table"><thead><tr><th>เลขที่เอกสาร</th><th>ลูกค้า</th><th>วันที่รับ</th><th>รับด้วย</th><th style="text-align:right">ยอดมัดจำ</th><th style="text-align:right">ตัดแล้ว</th><th style="text-align:right">คงเหลือ</th><th>การตัด</th><th class="no-print"></th></tr></thead><tbody>
         ${list.map(function(d){
           const used = depositUsed(d), rem = depositRemaining(d);
-          const mlabel = ({cash:'เงินสด',transfer:'โอน',check:'เช็ค'})[d.method]||'-';
+          const mlabel = depMethodLabel(d.method);
           const uses = (d.usages||[]).filter(u=>!u.removed);
           return `<tr${d.cancelled?' style="opacity:.6"':''}>
             <td><b>${escapeHtml(d.no||'-')}</b>${d.cancelled?` <span class="badge badge-unpaid" style="font-size:10px">ยกเลิก</span>`:(rem<=0.001?` <span class="badge badge-status-cleared" style="font-size:10px">ใช้หมดแล้ว</span>`:'')}${d.note?`<br><span class="helper-text" style="margin:0">${escapeHtml(d.note)}</span>`:''}${d.cancelled&&d.cancelReason?`<br><span class="helper-text" style="margin:0">เหตุผล: ${escapeHtml(d.cancelReason)}</span>`:''}</td>
             <td>${escapeHtml(d.customerName||'')}</td>
-            <td>${fmtDate(d.date)}</td><td>${mlabel}</td>
+            <td>${fmtDate(d.date)}</td><td>${mlabel}${d.bank?` · ${escapeHtml(d.bank)}`:''}${d.slipUrl?`<br><span class="no-print">${slipUrlList(d.slipUrl).map((u,i,arr)=>`<a href="${escapeHtml(u)}" target="_blank" title="เปิดดูใบโอน">📎 ใบโอน${arr.length>1?' '+(i+1):''}</a>`).join(' ')}</span>`:''}${d.checkId?`<br><span class="no-print helper-text" style="margin:0">🧾 เข้าหน้าเช็คแล้ว</span>`:''}${d.branch?`<br><span class="helper-text" style="margin:0">${escapeHtml(d.branch)}</span>`:''}</td>
             <td style="text-align:right">${fmtMoney(d.amount)}</td>
             <td style="text-align:right">${fmtMoney(used)}</td>
             <td style="text-align:right;font-weight:700">${fmtMoney(rem)}</td>
@@ -3071,44 +3071,185 @@ function renderTab4(){
       </tbody></table></div>` : `<div class="empty-state">${peakIcon(26)}<div>ไม่มีรายการ</div></div>`}
     </div>`;
 }
+const DEP_METHODS = [
+  {id:'cash', label:'เงินสด', icon:'💵'},
+  {id:'transfer', label:'โอนจ่าย', icon:'🏦'},
+  {id:'check', label:'เช็ค', icon:'🧾'},
+  {id:'credit_card', label:'บัตรเครดิต', icon:'💳'},
+];
+function depMethodLabel(m){ const x = DEP_METHODS.find(k=>k.id===m); return x ? x.icon+' '+x.label : '-'; }
 function openDepositForm(id){
   const d = id ? DB.deposits.find(x=>x.id===id) : null;
   window.__editingDepId = d ? d.id : null;
+  window.__depMethod = d ? (d.method||'cash') : 'cash';
+  window.__slipImages = []; window.__slipRemove = []; window.__saleCheckFull = null; window.__saleCheckThumb = null;
   const used = d ? depositUsed(d) : 0;
+  const branches = getBranchList();
+  const defBranch = d ? (d.branch||'') : (CURRENT.branch || '');
+  const hasSlip = !!(d && d.slipUrl);
   openModal(`
     <div class="modal-header"><div class="modal-title">${peakIcon()} ${d?'แก้ไขมัดจำ':'บันทึกมัดจำลูกค้า'}</div><button class="modal-close" onclick="closeModal()">✕</button></div>
-    <div class="modal-body"><div class="form-grid">
-      <div class="field"><label>เลขที่เอกสารมัดจำ</label><input type="text" id="dNo" placeholder="เช่น DP0001" value="${escapeHtml(d?d.no:'')}"></div>
-      <div class="field"><label>วันที่รับมัดจำ</label><input type="date" id="dDate" value="${d?d.date:todayStr()}"></div>
-      <div class="field full"><label>ชื่อลูกค้า</label><input type="text" id="dCust" placeholder="ชื่อลูกค้า" value="${escapeHtml(d?d.customerName:'')}"></div>
-      <div class="field"><label>ยอดมัดจำ (บาท)</label><input type="number" id="dAmt" step="0.01" placeholder="0.00" value="${d?d.amount:''}">${used>0?`<span class="helper-text">ตัดไปแล้ว ฿${fmtMoney(used)} — ลดยอดต่ำกว่านี้ไม่ได้</span>`:''}</div>
-      <div class="field"><label>รับด้วย</label><select id="dMethod"><option value="cash" ${d&&d.method==='cash'?'selected':''}>เงินสด</option><option value="transfer" ${d&&d.method==='transfer'?'selected':''}>โอน</option><option value="check" ${d&&d.method==='check'?'selected':''}>เช็ค</option></select></div>
-      <div class="field full"><label>หมายเหตุ <span class="helper-text" style="margin:0;display:inline">(ไม่บังคับ)</span></label><input type="text" id="dNote" value="${escapeHtml(d?(d.note||''):'')}"></div>
-    </div></div>
-    <div class="modal-footer"><button class="btn btn-outline" onclick="closeModal()">ยกเลิก</button><button class="btn btn-primary" onclick="submitDeposit()">${d?'บันทึกการแก้ไข':'บันทึก'}</button></div>`);
+    <div class="modal-body">
+      <div style="background:linear-gradient(135deg,#FFF8DC,#F4FAEA);border:1px solid #EADB9A;border-radius:12px;padding:10px 14px;margin-bottom:14px;font-size:12.5px;color:var(--ink-soft)">
+        🔖 ทะเบียนมัดจำ — บันทึกแล้ว พนักงานจะเลือกมาตัดตอนบันทึกรายการขายได้
+      </div>
+      <div class="form-grid">
+        <div class="field"><label>เลขที่เอกสารมัดจำ <span style="color:var(--red)">*</span></label><input type="text" id="dNo" placeholder="เช่น DP0001" value="${escapeHtml(d?d.no:'')}"></div>
+        <div class="field"><label>วันที่รับมัดจำ</label><input type="date" id="dDate" value="${d?d.date:todayStr()}"></div>
+        <div class="field full"><label>ชื่อลูกค้า <span style="color:var(--red)">*</span></label><input type="text" id="dCust" placeholder="ชื่อลูกค้า" value="${escapeHtml(d?d.customerName:'')}"></div>
+        <div class="field"><label>ยอดมัดจำ (บาท) <span style="color:var(--red)">*</span></label><input type="number" id="dAmt" step="0.01" placeholder="0.00" value="${d?d.amount:''}">${used>0?`<span class="helper-text">ตัดไปแล้ว ฿${fmtMoney(used)} — ลดยอดต่ำกว่านี้ไม่ได้</span>`:''}</div>
+        <div class="field"><label>สาขา</label><select id="dBranch"><option value="">— ไม่ระบุ —</option>${branches.map(b=>`<option value="${escapeHtml(b)}" ${defBranch===b?'selected':''}>${escapeHtml(b)}</option>`).join('')}</select></div>
+        <div class="field full">
+          <label>ประเภทการชำระเงิน</label>
+          <div class="pay-options" id="depPayOptions">
+            ${DEP_METHODS.map(m=>`<div class="pay-opt ${window.__depMethod===m.id?'selected':''}" data-id="${m.id}" onclick="selectDepMethod('${m.id}')"><span class="ic">${m.icon}</span>${m.label}</div>`).join('')}
+          </div>
+        </div>
+        <div class="field" id="dBankField" style="display:${window.__depMethod==='transfer'?'block':'none'}"><label>ธนาคารที่รับโอน <span style="color:var(--red)">*</span></label>
+          <select id="dBank"><option value="">เลือกธนาคาร</option>${BANKS.map(b=>`<option value="${b}" ${d&&d.bank===b?'selected':''}>${b}</option>`).join('')}</select>
+        </div>
+        <div class="field full" id="slipField" style="display:${window.__depMethod==='transfer'?'block':'none'}">
+          <label>รูปใบโอน (แนบได้หลายรูป) ${hasSlip?'<span class="helper-text" style="margin:0;display:inline">(ไม่บังคับตอนแก้ไข)</span>':'<span style="color:var(--red)">*</span>'}</label>
+          <div id="slipUploadBox" style="border:1.5px dashed var(--border);border-radius:10px;padding:10px;display:flex;flex-wrap:wrap;gap:10px;align-items:center">${slipBoxHtml()}</div>
+          ${hasSlip?`<div class="helper-text" style="margin-top:6px"><div>มีใบโอนแนบอยู่แล้ว — ติ๊ก "นำออก" ที่รูปเก่าที่ต้องการเปลี่ยน แล้วแนบรูปใหม่ด้านบน รูปเก่าจะถูกย้ายไปถังขยะ Drive</div>
+            ${slipUrlList(d.slipUrl).map((u,i)=>`<label style="display:flex;align-items:center;gap:8px;margin-top:4px;cursor:pointer"><input type="checkbox" onchange="toggleDepSlipRemove(${i},this.checked)" style="width:16px;height:16px;accent-color:var(--red)"><a href="${escapeHtml(u)}" target="_blank">รูปที่ ${i+1} ↗</a> นำออก</label>`).join('')}</div>`:''}
+          <input type="file" id="slipFileInput" accept="image/*" multiple style="display:none" onchange="handleSlipImage(event)">
+        </div>
+        ${(d&&d.checkId)?`<div class="field full" id="depCheckLocked" style="display:${window.__depMethod==='check'?'block':'none'}"><div class="locked-notice">${peakIcon(13)} มัดจำนี้บันทึกเช็คเข้าหน้า "เช็ครับลูกหนี้" แล้ว — ถ้าจะแก้ข้อมูลเช็ค ให้ไปแก้ที่หน้านั้น</div></div>`:`
+        <div class="field full" id="saleCheckBlock" style="display:${window.__depMethod==='check'?'block':'none'};border:1.5px solid var(--border);border-radius:12px;padding:12px">
+          <div style="font-weight:600;margin-bottom:8px">🧾 ข้อมูลเช็ค <span class="helper-text" style="margin:0;display:inline">(จะเข้าไปอยู่ในหน้า "เช็ครับลูกหนี้" ให้อัตโนมัติ)</span></div>
+          <div class="form-grid">
+            <div class="field"><label>เลขที่เช็ค <span style="color:var(--red)">*</span></label><input type="text" id="sCheckNo" placeholder="เลขที่เช็ค"></div>
+            <div class="field"><label>ธนาคารของเช็ค <span style="color:var(--red)">*</span></label><input type="text" id="sCheckBank" list="saleCheckBankList" placeholder="เลือกหรือพิมพ์ชื่อธนาคาร"><datalist id="saleCheckBankList">${CHECK_BANKS.map(b=>`<option value="${b}">`).join('')}</datalist></div>
+            <div class="field"><label>วันที่ในเช็ค (วันครบกำหนด) <span style="color:var(--red)">*</span></label><input type="date" id="sCheckDate"></div>
+            <div class="field full"><label>รูปเช็ค <span class="helper-text" style="margin:0;display:inline">(ไม่บังคับ)</span></label>
+              <div id="saleCheckImgBox"><button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('saleCheckFileInput').click()">📎 แนบรูปเช็ค</button></div>
+              <input type="file" id="saleCheckFileInput" accept="image/*" style="display:none" onchange="handleSaleCheckImage(event)">
+            </div>
+          </div>
+        </div>`}
+        <div class="field full"><label>หมายเหตุ <span class="helper-text" style="margin:0;display:inline">(ไม่บังคับ)</span></label><input type="text" id="dNote" value="${escapeHtml(d?(d.note||''):'')}"></div>
+      </div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-outline" onclick="closeModal()">ยกเลิก</button><button class="btn btn-primary" onclick="submitDeposit()">${d?'บันทึกการแก้ไข':'บันทึกมัดจำ'}</button></div>`);
+}
+function selectDepMethod(id){
+  window.__depMethod = id;
+  document.querySelectorAll('#depPayOptions .pay-opt').forEach(el=>el.classList.toggle('selected', el.dataset.id===id));
+  const show = function(elId, on){ const el = document.getElementById(elId); if(el) el.style.display = on ? 'block' : 'none'; };
+  show('dBankField', id==='transfer'); show('slipField', id==='transfer');
+  show('saleCheckBlock', id==='check'); show('depCheckLocked', id==='check');
+}
+function toggleDepSlipRemove(i, on){
+  const ex = window.__editingDepId ? DB.deposits.find(x=>x.id===window.__editingDepId) : null;
+  if(!ex) return;
+  const u = slipUrlList(ex.slipUrl)[i]; if(!u) return;
+  window.__slipRemove = (window.__slipRemove||[]).filter(x=>x!==u);
+  if(on) window.__slipRemove.push(u);
+}
+async function uploadSlipsForDeposit(dep, images){
+  if(!APPS_SCRIPT_URL || !images || !images.length) return true;
+  const urls = []; let failed = 0;
+  for(let i=0;i<images.length;i++){
+    try{
+      const res = await fetch(APPS_SCRIPT_URL, { method:'POST', body: JSON.stringify({ action:'saveSlipImage', data:{
+        base64: images[i].split(',')[1], filename: 'มัดจำ_'+(dep.no||'dep')+'_'+dep.id+'_'+(i+1)+'.jpg', date: dep.date, monthYearThai: thaiMonthYearFolder(dep.date) }}) });
+      const json = await res.json();
+      if(json && json.ok && json.url) urls.push(json.url); else failed++;
+    }catch(e){ console.error('uploadSlipsForDeposit failed', e); failed++; }
+  }
+  if(urls.length){
+    const cur = DB.deposits.find(x=>x.id===dep.id);
+    if(cur){ cur.slipUrl = slipUrlList(cur.slipUrl).concat(urls).join('|'); try{ await saveDeposits(); }catch(e){} await pushDepositUpsert(cur); renderShell(); }
+  }
+  if(failed) toast('บันทึกมัดจำแล้ว แต่ใบโอน '+failed+' รูปอัปโหลดไม่สำเร็จ — กด "แก้ไข" แล้วแนบใหม่', true);
+  return failed===0;
+}
+async function removeSlipsFromDeposit(id, urls){
+  const cur = DB.deposits.find(x=>x.id===id);
+  if(!cur || !urls || !urls.length) return;
+  cur.slipUrl = slipUrlList(cur.slipUrl).filter(u=>!urls.includes(u)).join('|');
+  try{ await saveDeposits(); }catch(e){}
+  await pushDepositUpsert(cur); renderShell();
+  if(APPS_SCRIPT_URL){
+    try{
+      const res = await fetch(APPS_SCRIPT_URL, { method:'POST', body: JSON.stringify({ action:'trashSlipFiles', data:{ urls } }) });
+      const json = await res.json();
+      if(json && json.ok){ toast('เปลี่ยนรูปใบโอนแล้ว — รูปเก่าถูกย้ายไปถังขยะ Drive'); return; }
+    }catch(e){ console.error('trashSlipFiles failed', e); }
+    toast('เปลี่ยนรูปในระบบแล้ว แต่ย้ายรูปเก่าใน Drive ไม่สำเร็จ — ลบเองได้ในโฟลเดอร์ใบโอน', true);
+  }
+}
+async function createCheckFromDeposit(dep, chkIn, fullImg, thumb){
+  const chk = { id: dep.checkId, status:'pending_deposit', createdAt: Date.now(), enteredBy: CURRENT.id,
+    dateReceived: dep.date, company: dep.customerName, bank: chkIn.bank, amount: dep.amount,
+    checkNo: chkIn.checkNo, checkDate: chkIn.checkDate, branch: dep.branch || CURRENT.branch || 'สำนักงานใหญ่',
+    note: 'มัดจำ เลขที่ '+dep.no, thumb: thumb || null };
+  DB.checks.push(chk);
+  try{ await saveChecks(); }
+  catch(e){
+    DB.checks.pop();
+    const cur = DB.deposits.find(x=>x.id===dep.id);
+    if(cur){ delete cur.checkId; try{ await saveDeposits(); }catch(_){} pushDepositUpsert(cur); }
+    toast('บันทึกมัดจำแล้ว แต่บันทึกเช็คไม่สำเร็จ — กรุณาไปบันทึกที่หน้า "เช็ครับลูกหนี้" เอง', true);
+    return;
+  }
+  pushCheckUpsert(chk);
+  if(fullImg){
+    lsSet('sst_checkimg_'+chk.id, fullImg);
+    if(window.storage){ try{ await window.storage.set('sst_checkimg_'+chk.id, JSON.stringify(fullImg), true); }catch(e){} }
+    pushCheckImageToDrive(chk, fullImg);
+  }
+  renderShell();
+  toast('บันทึกเช็คเข้าหน้า "เช็ครับลูกหนี้" แล้ว');
 }
 async function submitDeposit(){
   if(!canManageDeposits()){ toast('เฉพาะบัญชี/แอดมินเท่านั้น', true); return; }
   const g = id => (document.getElementById(id)||{}).value || '';
   const no = g('dNo').trim(), cust = g('dCust').trim(), amt = r2(g('dAmt')), date = g('dDate') || todayStr();
+  const method = window.__depMethod || 'cash';
+  const editId = window.__editingDepId;
+  const ex = editId ? DB.deposits.find(x=>x.id===editId) : null;
   if(!no){ toast('กรุณากรอกเลขที่เอกสารมัดจำ', true); flagInvalidField('dNo'); return; }
   if(!cust){ toast('กรุณากรอกชื่อลูกค้า', true); flagInvalidField('dCust'); return; }
   if(!(amt>0)){ toast('กรุณากรอกยอดมัดจำให้ถูกต้อง', true); flagInvalidField('dAmt'); return; }
-  const editId = window.__editingDepId;
   const dup = DB.deposits.find(x=>x.id!==editId && !x.cancelled && String(x.no).trim().toLowerCase()===no.toLowerCase());
   if(dup){ toast('เลขที่เอกสารนี้มีอยู่แล้ว ('+dup.customerName+')', true); flagInvalidField('dNo'); return; }
+  if(ex && amt < depositUsed(ex) - 0.001){ toast('ยอดมัดจำต่ำกว่ายอดที่ตัดไปแล้ว (฿'+fmtMoney(depositUsed(ex))+')', true); flagInvalidField('dAmt'); return; }
+  const bank = method==='transfer' ? g('dBank') : '';
+  if(method==='transfer' && !bank){ toast('กรุณาเลือกธนาคารที่รับโอน', true); flagInvalidField('dBank'); return; }
+  const slipsRemoving = (window.__slipRemove||[]).filter(u=>ex && slipUrlList(ex.slipUrl).includes(u));
+  const keptSlips = ex ? slipUrlList(ex.slipUrl).filter(u=>!slipsRemoving.includes(u)) : [];
+  if(method==='transfer' && !(window.__slipImages||[]).length && !keptSlips.length && !(ex && ex.slipUrl)){ toast('กรุณาแนบรูปใบโอน', true); flagInvalidField('slipField'); return; }
+  if(method==='transfer' && slipsRemoving.length && !(window.__slipImages||[]).length && !keptSlips.length){ toast('ติ๊กนำรูปเก่าออกแล้ว กรุณาแนบรูปใหม่ด้วย', true); flagInvalidField('slipField'); return; }
+  let chkIn = null;
+  const needCheck = method==='check' && !(ex && ex.checkId);
+  if(needCheck){
+    chkIn = collectSaleCheckForm();
+    if(!chkIn || !chkIn.checkNo){ toast('กรุณากรอกเลขที่เช็ค', true); flagInvalidField('sCheckNo'); return; }
+    if(!chkIn.bank){ toast('กรุณากรอกธนาคารของเช็ค', true); flagInvalidField('sCheckBank'); return; }
+    if(!chkIn.checkDate){ toast('กรุณาเลือกวันที่ในเช็ค', true); flagInvalidField('sCheckDate'); return; }
+  }
+  const saleCheckFull = window.__saleCheckFull, saleCheckThumb = window.__saleCheckThumb;
+  const slipsToUpload = method==='transfer' ? (window.__slipImages||[]).slice() : [];
+  const branch = g('dBranch');
   let d;
-  if(editId){
-    d = DB.deposits.find(x=>x.id===editId); if(!d) return;
-    if(amt < depositUsed(d) - 0.001){ toast('ยอดมัดจำต่ำกว่ายอดที่ตัดไปแล้ว (฿'+fmtMoney(depositUsed(d))+')', true); flagInvalidField('dAmt'); return; }
-    d.no = no; d.customerName = cust; d.amount = amt; d.date = date; d.method = g('dMethod'); d.note = g('dNote').trim();
+  if(ex){
+    d = ex;
+    Object.assign(d, {no, customerName:cust, amount:amt, date, method, bank, branch, note:g('dNote').trim()});
   } else {
-    d = {id:uid(), no, customerName:cust, amount:amt, date, method:g('dMethod'), note:g('dNote').trim(), enteredBy:CURRENT.name, enteredById:CURRENT.id, createdAt:Date.now(), cancelled:false, usages:[]};
+    d = {id:uid(), no, customerName:cust, amount:amt, date, method, bank, branch, note:g('dNote').trim(), enteredBy:CURRENT.name, enteredById:CURRENT.id, createdAt:Date.now(), cancelled:false, usages:[]};
     DB.deposits.push(d);
   }
+  if(needCheck) d.checkId = uid();
   try{ await saveDeposits(); }catch(e){ toast('บันทึกไม่สำเร็จ กรุณาลองใหม่', true); return; }
-  pushDepositUpsert(d);
-  window.__editingDepId = null; closeModal(); renderShell(); toast('บันทึกมัดจำเรียบร้อย');
+  window.__editingDepId = null; window.__slipImages = []; window.__slipRemove = [];
+  closeModal(); renderShell(); toast('บันทึกมัดจำเรียบร้อย');
+  pushDepositUpsert(d).then(async function(){
+    if(slipsToUpload.length) await uploadSlipsForDeposit(d, slipsToUpload);
+    if(slipsRemoving.length) await removeSlipsFromDeposit(d.id, slipsRemoving);
+  });
+  if(needCheck) createCheckFromDeposit(d, chkIn, saleCheckFull, saleCheckThumb);
 }
 function openCancelDeposit(id){
   const d = DB.deposits.find(x=>x.id===id); if(!d) return;
@@ -3124,7 +3265,17 @@ async function confirmCancelDeposit(id){
   if(!reason){ toast('กรุณาระบุเหตุผล', true); flagInvalidField('depCancelReason'); return; }
   d.cancelled = true; d.cancelReason = reason; d.cancelledBy = CURRENT.name; d.cancelledAt = Date.now();
   try{ await saveDeposits(); }catch(e){ d.cancelled=false; toast('บันทึกไม่สำเร็จ', true); return; }
-  pushDepositUpsert(d); closeModal(); renderShell(); toast('ยกเลิกมัดจำแล้ว');
+  pushDepositUpsert(d);
+  let msg = '';
+  if(d.checkId){
+    const ci = DB.checks.findIndex(x=>x.id===d.checkId);
+    if(ci>=0 && DB.checks[ci].status==='pending_deposit'){
+      const cid = d.checkId; const removed = DB.checks[ci]; DB.checks.splice(ci,1);
+      try{ await saveChecks(); pushCheckDelete(cid); d.checkId=''; await saveDeposits(); pushDepositUpsert(d); msg=' และลบเช็คที่เชื่อมอยู่ในเช็ครับลูกหนี้แล้ว'; }
+      catch(e){ DB.checks.splice(ci,0,removed); msg=' (ลบเช็คในเช็ครับลูกหนี้ไม่สำเร็จ กรุณาลบเอง)'; }
+    } else if(ci>=0){ msg=' (เช็คที่เชื่อมอยู่ฝากแล้ว/ผ่านแล้ว จึงไม่ถูกลบ กรุณาตรวจสอบในเช็ครับลูกหนี้)'; }
+  }
+  closeModal(); renderShell(); toast('ยกเลิกมัดจำแล้ว'+msg);
 }
 async function restoreDeposit(id){
   const d = DB.deposits.find(x=>x.id===id); if(!d) return;
