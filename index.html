@@ -467,7 +467,7 @@ tr:hover td{background:var(--surface-soft);}
 // ระบบเช็คเวอร์ชันอัตโนมัติ — แก้ปัญหาเบราว์เซอร์บางเครื่อง (โดยเฉพาะมือถือ)
 // จำหน้าเว็บเก่าค้างไว้ไม่ยอมโหลดใหม่ แม้จะอัปเดตไฟล์บน GitHub แล้วก็ตาม
 // ทำงานทุกครั้งที่เปิดหน้า โดยไม่ต้องให้ใครกดล้างแคชเองอีกต่อไป
-const APP_VERSION = 'sst-build-20261126-49';
+const APP_VERSION = 'sst-build-20261217-51';
 (function checkForUpdate(){
   try{
     fetch(location.pathname + '?_cachebust=' + Date.now(), {cache:'no-store'})
@@ -490,6 +490,7 @@ const PAY_TYPES = [
   {id:'check', label:'เช็ค', icon:'🧾', badge:'badge-check'},
   {id:'unpaid', label:'ยังไม่ได้ชำระ', icon:'⏳', badge:'badge-unpaid'},
   {id:'paid', label:'ชำระแล้ว', icon:'✅', badge:'badge-status-cleared'},
+  {id:'depcut', label:'ตัดมัดจำ', icon:'🔖', badge:'badge-status-deposited'},
 ];
 const BANKS = ['KBANK','BBL'];
 const CHECK_BANKS = ['KBANK','BBL','SCB','KTB','BAY','TMBTHANACHART','GSB','CIMB','UOB'];
@@ -499,10 +500,11 @@ const TABS = [
   {id:'tab2', label:'ยอดรวมเงินสด (HS/IV)', group:'หลัก'},
   {id:'tab3', label:'เช็ครับลูกหนี้', group:'หลัก'},
   {id:'tab3cal', label:'ปฏิทินเช็ครับ', group:'หลัก'},
+  {id:'tab4', label:'มัดจำลูกค้า', group:'หลัก'},
   {id:'settings', label:'ตั้งค่าสิทธิ์', group:'ผู้ดูแลระบบ', adminOnly:true},
 ];
 
-let DB = { users: [], sales: [], checks: [], branches: [], cashEntries: [], cashThresholds: null };
+let DB = { users: [], sales: [], checks: [], branches: [], cashEntries: [], cashThresholds: null, deposits: [] };
 let CURRENT = null;
 let ACTIVE_TAB = 'dashboard';
 let TAB2_SUBVIEW = 'HS';
@@ -537,7 +539,7 @@ function lsSet(key, value){
     }
   }
 }
-let lastSalesWriteAt = 0, lastChecksWriteAt = 0, lastUsersWriteAt = 0, lastBranchesWriteAt = 0, lastCashEntriesWriteAt = 0, lastThresholdWriteAt = 0;
+let lastSalesWriteAt = 0, lastChecksWriteAt = 0, lastUsersWriteAt = 0, lastBranchesWriteAt = 0, lastCashEntriesWriteAt = 0, lastThresholdWriteAt = 0, lastDepositsWriteAt = 0;
 const WRITE_COOLDOWN_MS = 20000;
 
 async function loadDB(){
@@ -547,6 +549,7 @@ async function loadDB(){
   const b = await safeGet('sst_branches');
   const ce = await safeGet('sst_cashentries');
   DB.cashThresholds = await safeGet('sst_cash_thresholds');
+  DB.deposits = (await safeGet('sst_deposits')) || [];
   DB.users = u || defaultUsers();
   DB.sales = s || [];
   DB.checks = c || [];
@@ -604,6 +607,15 @@ async function loadDB(){
           const localOnlyChecks = DB.checks.filter(c=>!remoteCheckIds.has(c.id));
           DB.checks = remoteChecks.concat(localOnlyChecks);
           lsSet('sst_checks', DB.checks);
+        }
+        if(json.deposits && (Date.now()-lastDepositsWriteAt > WRITE_COOLDOWN_MS)){
+          try{
+            const remoteDeps = JSON.parse(json.deposits);
+            const remoteDepIds = new Set(remoteDeps.map(x=>x.id));
+            const localOnlyDeps = DB.deposits.filter(x=>!remoteDepIds.has(x.id));
+            DB.deposits = remoteDeps.concat(localOnlyDeps);
+            lsSet('sst_deposits', DB.deposits);
+          }catch(e){ console.warn('bad deposits payload', e); }
         }
         if(json.cashEntries && (Date.now()-lastCashEntriesWriteAt > WRITE_COOLDOWN_MS)){
           const remoteCashEntries = JSON.parse(json.cashEntries);
@@ -727,6 +739,16 @@ async function pushCheckDelete(checkId, throwOnError){
     await postToAppsScript({ action:'deleteCheck', data:{ id: checkId } });
   }catch(e){
     console.warn('pushCheckDelete failed (deleted on this device only)', e);
+    if(throwOnError) throw e;
+  }
+}
+async function saveDeposits(){ lastDepositsWriteAt = Date.now(); await cloudSet('sst_deposits', DB.deposits); }
+async function pushDepositUpsert(dep, throwOnError){
+  if(!APPS_SCRIPT_URL) return;
+  try{
+    await postToAppsScript({ action:'upsertDeposit', data:{ deposit: dep } });
+  }catch(e){
+    console.warn('pushDepositUpsert failed (saved on this device only)', e);
     if(throwOnError) throw e;
   }
 }
@@ -963,6 +985,7 @@ function canSeeTab(tabId){
   if(tabId==='dashboard') return !!CURRENT.tabs.tab1;
   if(tabId==='settings') return false;
   if(tabId==='tab3cal') return !!CURRENT.tabs.tab3;
+  if(tabId==='tab4') return canManageDeposits();
   return !!CURRENT.tabs[tabId];
 }
 
@@ -1020,6 +1043,7 @@ function renderContent(){
     tab2:['ยอดรวมเงินสด (HS / IV)','เงินสด ≥ '+fmtMoney0(cashThresholdFor(todayStr()))+' บาท แยกตามเลขที่บิล (เกณฑ์ตามวันที่ของแต่ละรายการ)'],
     tab3:['เช็ครับลูกหนี้','บันทึกและติดตามเช็คที่รับจากลูกค้า'],
     tab3cal:['ปฏิทินเช็ครับ','แจ้งเตือนก่อนถึงกำหนดนำเช็คเข้าธนาคาร 10 วัน'],
+    tab4:['มัดจำลูกค้า','ทะเบียนมัดจำที่รับจากลูกค้า — พนักงานเลือกมาตัดตอนบันทึกรายการขาย'],
     settings:['ตั้งค่าสิทธิ์','จัดการพนักงานและสิทธิ์การเข้าถึง'],
   };
   document.getElementById('pageTitle').innerHTML = peakIcon(15)+' '+titles[ACTIVE_TAB][0];
@@ -1031,6 +1055,7 @@ function renderContent(){
   else if(ACTIVE_TAB==='tab2') el.innerHTML = renderTab2();
   else if(ACTIVE_TAB==='tab3') el.innerHTML = renderTab3();
   else if(ACTIVE_TAB==='tab3cal') el.innerHTML = renderTab3Cal();
+  else if(ACTIVE_TAB==='tab4') el.innerHTML = renderTab4();
   else if(ACTIVE_TAB==='settings') el.innerHTML = renderSettings();
   afterRender();
 }
@@ -1202,7 +1227,7 @@ function renderTab1Table(printMode){
           <td><span class="badge ${pt?pt.badge:''}">${pt?pt.icon+' '+pt.label:'-'}</span>${(r.paymentType==='paid'&&r.paidDate)?`<br><span class="helper-text" style="margin:0;font-size:10.5px">ชำระวันที่ ${fmtDate(r.paidDate)}${paidAtBranchNote(r)}</span>`:''}${r.receivesCreditId?`<br><span class="helper-text" style="margin:0;font-size:10.5px">รับชำระบิลเครดิต</span>`:''}</td>
           <td>${r.bank?escapeHtml(r.bank):'-'}${r.slipUrl?`<br><span class="no-print">${slipUrlList(r.slipUrl).map((u,i,arr)=>`<a href="${escapeHtml(u)}" target="_blank" title="เปิดดูใบโอน">📎 ใบโอน${arr.length>1?' '+(i+1):''}</a>`).join(' ')}</span>`:''}${r.checkId?`<br><span class="no-print helper-text" style="margin:0">🧾 เข้าหน้าเช็คแล้ว</span>`:''}</td>
           ${isCredit?`<td>${r.creditDays?r.creditDays+' วัน':'-'}</td>`:''}
-          <td>${r.cancelled?`<b>เหตุผลยกเลิก:</b> ${escapeHtml(r.cancelReason||'-')}`:(r.note?escapeHtml(r.note):'-')}</td>
+          <td>${r.cancelled?`<b>เหตุผลยกเลิก:</b> ${escapeHtml(r.cancelReason||'-')}`:(r.note?escapeHtml(r.note):'-')}${saleDepositLinesHtml(r.id)}</td>
           <td>${escapeHtml(r.branch)}<br><span class="helper-text" style="margin:0">${escapeHtml(r.employeeName)}</span></td>
           <td class="no-print" style="display:flex;gap:6px;flex-wrap:wrap">
             ${((CURRENT.role==='admin'||CURRENT.role==='supervisor') || (r.employeeId===CURRENT.id && isWithinEditWindow(r.date)))?`<button class="btn btn-outline btn-sm" onclick="editSale('${r.id}')">แก้ไข</button>`:''}
@@ -1357,6 +1382,7 @@ function openSaleForm(prefill, editRecord){
   const keepAttachments = !!window.__keepSlip;
   if(!keepAttachments){ window.__slipRemove = []; window.__slipImages = []; window.__saleCheckFull = null; window.__saleCheckThumb = null; }
   window.__keepSlip = false;
+  if(!keepAttachments || e){ window.__depCuts = {}; window.__depSearch = ''; if(e){ saleDepositUses(e.id).forEach(function(u){ window.__depCuts[u.depId] = u.amount; }); } }
   if(prefill.creditSaleId){ window.__receiveCreditId = prefill.creditSaleId; window.__receivePrefill = prefill; }
   else if(!keepAttachments || e){ window.__receiveCreditId = null; window.__receivePrefill = null; }
   const date = e ? e.date : (prefill.creditSaleId ? (prefill.date || todayStr()) : (getTab1FilterDate() || todayStr()));
@@ -1374,7 +1400,7 @@ function openSaleForm(prefill, editRecord){
       <div class="form-grid">
         <div class="field"><label>ลำดับที่</label><input type="number" id="fNo" value="${noValue}"></div>
         <div class="field"><label>${prefill.creditSaleId?'วันที่ลูกค้าโอนชำระ':'วันที่บันทึก'}</label><input type="date" id="fDate" value="${date}" ${prefill.creditSaleId?('max="'+todayStr()+'"'+(creditBillDate?' min="'+creditBillDate+'"':'')):(CURRENT.role!=='admin'?'min="'+todayStr()+'"':'')} oninput="document.getElementById('fDateCap').textContent=formatDDMMYYYY(this.value)"><span class="helper-text" id="fDateCap">${formatDDMMYYYY(date)}</span></div>
-        <div class="field full"><label>ชื่อลูกค้า</label><input type="text" id="fCustomer" placeholder="ชื่อลูกค้า" value="${escapeHtml(e?e.customerName:(prefill.customerName||''))}"></div>
+        <div class="field full"><label>ชื่อลูกค้า</label><input type="text" id="fCustomer" oninput="refreshDepPicker()" placeholder="ชื่อลูกค้า" value="${escapeHtml(e?e.customerName:(prefill.customerName||''))}"></div>
         <div class="field"><label>ชื่อผู้ติดต่อ <span class="helper-text" style="margin:0;display:inline">(ไม่บังคับ)</span></label><input type="text" id="fContactName" placeholder="(ไม่บังคับ)" value="${escapeHtml(e?(e.contactName||''):'')}"></div>
         <div class="field"><label>เบอร์โทร <span class="helper-text" style="margin:0;display:inline">(ไม่บังคับ)</span></label><input type="tel" id="fContactPhone" placeholder="(ไม่บังคับ)" value="${escapeHtml(e?(e.contactPhone||''):'')}"></div>
         <div class="field"><label>เลขที่บิล</label><input type="text" id="fBill" placeholder="เช่น HS0001 / IV0002" value="${escapeHtml(e?e.billNo:(prefill.billNo||''))}"></div>
@@ -1435,6 +1461,7 @@ function openSaleForm(prefill, editRecord){
           <p class="helper-text" style="margin-bottom:0">ชื่อบริษัท/ลูกค้า จำนวนเงิน วันที่รับเช็ค และสาขา จะใช้ตามรายการขายนี้</p>
         </div>`}
         ${TAB1_CUSTVIEW==='credit'?`<div class="field"><label>เครดิต (กี่วัน)</label><input type="number" id="fCreditDays" placeholder="เช่น 30" value="${e&&e.creditDays?e.creditDays:''}"></div>`:''}
+        <div class="field full" id="depPickerBox"><div id="depPicker"></div></div>
         <div class="field full"><label>หมายเหตุทั่วไป</label><input type="text" id="fNote" placeholder="(ไม่บังคับ)" value="${escapeHtml(e?(e.note||''):(prefill.billNo?'ชำระแยกช่องทาง':''))}"></div>
         ${(CURRENT.role==='admin'||CURRENT.role==='supervisor')?`<div class="field full"><label>สาขา</label><input type="text" id="fBranch" list="saleBranchList" placeholder="สาขา" value="${escapeHtml(e?e.branch:'')}"><datalist id="saleBranchList">${getBranchList().map(b=>`<option value="${escapeHtml(b)}">`).join('')}</datalist></div>`:''}
       </div>
@@ -1445,6 +1472,7 @@ function openSaleForm(prefill, editRecord){
       <button class="btn btn-primary" onclick="submitSale()">${e?'บันทึกการแก้ไข':'บันทึก'}</button>
     </div>
   `);
+  refreshDepPicker();
 }
 window.__selectedPayType = null;
 // ต้องแนบใบโอนเมื่อ: โอนจ่าย หรือ มัดจำที่ชำระด้วยการโอน
@@ -1642,6 +1670,7 @@ function collectSaleForm(){
     branch: (CURRENT.role==='admin'||CURRENT.role==='supervisor') ? (document.getElementById('fBranch')?.value.trim()||'สำนักงานใหญ่') : CURRENT.branch,
     creditDays: TAB1_CUSTVIEW==='credit' ? (Number(document.getElementById('fCreditDays')?.value)||0) : undefined,
     pinkBill: document.getElementById('fPinkBill') ? document.getElementById('fPinkBill').checked : false,
+    depositCuts: collectDepCuts(),
     yellowBill: document.getElementById('fYellowBill') ? document.getElementById('fYellowBill').checked : false,
     reservation: document.getElementById('fReservation') ? document.getElementById('fReservation').checked : false,
     paidDate: (window.__selectedPayType==='paid') ? ((document.getElementById('fPaidDate')||{}).value || todayStr()) : '',
@@ -1653,6 +1682,8 @@ function validateSale(f, chkIn){
   if(!f.billNo) return {msg:'กรุณากรอกเลขที่บิล', field:'fBill'};
   if(!f.amount || f.amount<=0) return {msg:'กรุณากรอกยอดเงินให้ถูกต้อง', field:'fAmount'};
   if(!f.paymentType) return {msg:'กรุณาเลือกประเภทการชำระเงิน', field:'payOptions'};
+  const depErr = validateDepCuts(f);
+  if(depErr) return depErr;
   if(f.paymentType==='transfer' && !f.bank) return {msg:'กรุณาเลือกธนาคาร', field:'fBank'};
   if(f.paymentType==='paid' && !f.paidDate) return {msg:'กรุณาเลือกวันที่ชำระแล้ว', field:'fPaidDate'};
   const ex = window.__editingSaleId ? DB.sales.find(x=>x.id===window.__editingSaleId) : null;
@@ -1708,6 +1739,7 @@ function previewSale(){
         ${f.reservation?`<div class="preview-row"><span class="k">ชนิดเอกสาร</span><span class="v">📝 ใบจอง (รอบัญชีจับคู่เลขบิลจริง)</span></div>`:''}
         <div class="preview-row"><span class="k">ประเภทชำระ</span><span class="v">${pt.icon} ${pt.label}</span></div>
         ${f.bank?`<div class="preview-row"><span class="k">ธนาคาร</span><span class="v">${f.bank}</span></div>`:''}
+        ${(f.depositCuts&&f.depositCuts.length)?`<div class="preview-row"><span class="k">ตัดมัดจำ</span><span class="v">${f.depositCuts.map(c=>escapeHtml(c.depNo)+' ฿'+fmtMoney(c.amount)).join('<br>')}</span></div>`:''}
         ${f.paymentType==='deposit'&&f.depositMethod?`<div class="preview-row"><span class="k">ชำระมัดจำด้วย</span><span class="v">${({cash:'เงินสด',transfer:'โอนจ่าย',check:'เช็ค',credit_card:'บัตรเครดิต'})[f.depositMethod]||f.depositMethod}</span></div>`:''}
         ${(needsSlip(f.paymentType,f.depositMethod)&&(window.__slipImages||[]).length)?`<div class="preview-row"><span class="k">ใบโอน</span><span class="v">📎 แนบ ${(window.__slipImages||[]).length} รูป</span></div>`:''}
         ${(needsCheckEntry(f.paymentType,f.depositMethod)&&chkIn&&chkIn.checkNo)?`<div class="preview-row"><span class="k">เช็ค</span><span class="v">เลขที่ ${escapeHtml(chkIn.checkNo)} · ${escapeHtml(chkIn.bank)} · ${fmtDate(chkIn.checkDate)}${window.__saleCheckFull?' · 📎 แนบรูป':''}</span></div>`:''}
@@ -1730,10 +1762,12 @@ function reopenEditSaleForm(){
 async function submitSale(){
   // ถ้ากดยืนยันจากหน้า "ตัวอย่าง" ฟอร์มเดิมไม่อยู่ใน DOM แล้ว ให้ใช้ข้อมูลที่เก็บไว้ตอนกดดูตัวอย่าง
   const formLive = !!document.getElementById('fNo');
-  const f = formLive ? collectSaleForm() : (window.__lastPreviewForm || collectSaleForm());
+  const f0 = formLive ? collectSaleForm() : (window.__lastPreviewForm || collectSaleForm());
   const chkIn = formLive ? collectSaleCheckForm() : (window.__lastPreviewCheck || null);
-  const err = validateSale(f, chkIn);
+  const err = validateSale(f0, chkIn);
   if(err){ toast(err.msg, true); flagInvalidField(err.field); return; }
+  const depCuts = (f0.depositCuts||[]).slice();
+  const f = Object.assign({}, f0); delete f.depositCuts;
   const saleCheckFull = window.__saleCheckFull, saleCheckThumb = window.__saleCheckThumb;
 
   const editId = window.__editingSaleId;
@@ -1766,6 +1800,7 @@ async function submitSale(){
     const slipsToUpload = needsSlip(updated.paymentType, updated.depositMethod) ? (window.__slipImages||[]).slice() : [];
     const slipsToRemove = true ? (window.__slipRemove||[]).filter(u=>slipUrlList(existing.slipUrl).includes(u)) : [];
     window.__slipImages = []; window.__slipRemove = [];
+    await applySaleDepositCuts(updated, depCuts);
     pushSaleUpsert(updated).then(()=>finishSlipChanges(updated, slipsToUpload, slipsToRemove));
     if(makeCheck) createCheckFromSale(updated, chkIn, saleCheckFull, saleCheckThumb);
     return;
@@ -1790,6 +1825,7 @@ async function submitSale(){
     return;
   }
   if(rec.receivesCreditId){ await markCreditBillPaid(rec); window.__receiveCreditId = null; window.__receivePrefill = null; }
+  await applySaleDepositCuts(rec, depCuts);
   renderShell();
   toast('บันทึกรายการเรียบร้อย');
   const slipsToUpload = needsSlip(rec.paymentType, rec.depositMethod) ? (window.__slipImages||[]).slice() : [];
@@ -1943,6 +1979,7 @@ async function confirmCancelSale(id){
     }
   }
   pushSaleUpsert(rec);
+  if(await setSaleDepositUsesRemoved(rec.id, true)) chkMsg += ' และคืนยอดมัดจำที่ตัดไว้แล้ว';
   if(rec.receivesCreditId){ if(await revertCreditBillOfReceipt(rec)) chkMsg += ' และคืนบิลเครดิตเดิมเป็น "ยังไม่ได้ชำระ"'; }
   const linkedEntries = DB.cashEntries.filter(e=>e.saleId===rec.id && !e.cancelled);
   if(linkedEntries.length){
@@ -1964,6 +2001,7 @@ async function uncancelSale(id){
   rec.cancelReason = '';
   await saveSales();
   pushSaleUpsert(rec);
+  await setSaleDepositUsesRemoved(rec.id, false);
   if(rec.receivesCreditId){ await reapplyCreditBillOfReceipt(rec); }
   const backEntries = DB.cashEntries.filter(e=>e.saleId===rec.id && e.cancelled);
   if(backEntries.length){
@@ -2577,6 +2615,7 @@ function renderTab3(){
         <div class="card-title">${peakIcon()} ${CHECK_VIEW==='pending'?'รายการเช็ครอนำเข้าธนาคาร':CHECK_VIEW==='deposited'?'เช็คที่นำเข้าธนาคารแล้ว (รอผ่านเช็ค)':'ประวัติเช็ครับ'}</div>
         ${CHECK_VIEW==='pending'?`<button class="btn btn-primary btn-sm no-print" onclick="openCheckForm()">+ บันทึกเช็คใหม่</button>`:''}
         ${CHECK_VIEW==='today'?`<button id="bulkClearBtn" class="btn btn-primary btn-sm no-print" onclick="openBulkEditClearedDate()">📅 แก้วันที่ผ่านที่เลือก (<span id="bulkCnt">${[...window.__t3Sel].filter(id=>DB.checks.some(c=>c.id===id&&c.status==='cleared')).length}</span>)</button>`:''}
+        ${CHECK_VIEW==='deposited'?`<button class="btn btn-outline btn-sm no-print" onclick="openStatementModal()">📄 อัปโหลด statement</button>`:''}
         ${CHECK_VIEW==='deposited'?`<button id="bulkClearBtn" class="btn btn-primary btn-sm no-print" onclick="openBulkCleared()">✓ ผ่านเช็คที่เลือก (<span id="bulkCnt">${[...window.__t3Sel].filter(id=>DB.checks.some(c=>c.id===id&&c.status==='deposited')).length}</span>)</button>`:''}
       </div>
       ${renderCheckTable(rows, CHECK_VIEW==='history'||CHECK_VIEW==='today')}
@@ -2693,6 +2732,415 @@ async function markDeposited(id){
   await saveChecks(); pushCheckUpsert(c); renderShell(); toast('บันทึกว่านำเช็คเข้าธนาคารแล้ว');
 }
 window.__t3Sel = new Set();
+
+/* ===== อัปโหลด statement ธนาคาร (PDF กรุงเทพ) เพื่อจับคู่และผ่านเช็ค ===== */
+function loadPdfJs(){
+  if(window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if(window.__pdfjsLoading) return window.__pdfjsLoading;
+  window.__pdfjsLoading = new Promise(function(resolve, reject){
+    const sc = document.createElement('script');
+    sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    sc.onload = function(){
+      try{ window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }catch(e){}
+      resolve(window.pdfjsLib);
+    };
+    sc.onerror = function(){ window.__pdfjsLoading = null; reject(new Error('โหลดตัวอ่าน PDF ไม่สำเร็จ (ตรวจสอบอินเทอร์เน็ต)')); };
+    document.head.appendChild(sc);
+  });
+  return window.__pdfjsLoading;
+}
+// แปลงข้อความใน PDF เป็นรายการ (ใช้ได้กับ statement ของธนาคารกรุงเทพที่มีคอลัมน์ วันที่ / วันที่มีผล / รายการ / เลขที่เช็ค / เดบิต / เครดิต / ยอดคงเหลือ)
+function parseStatementLines(lines){
+  const out = []; let skipped = 0;
+  const numRe = /^-?[\d,]+(\.\d+)?$/;
+  lines.forEach(function(line){
+    const t = line.split(/\s+/).filter(Boolean);
+    if(t.length < 4 || !/^\d{2}\/\d{2}\/\d{4}$/.test(t[0])) return;
+    const hasValDate = /^\d{2}\/\d{2}\/\d{4}$/.test(t[1]);   // บางแถว PDF แยกวันที่มีผลไปอยู่อีกบรรทัด ให้ใช้วันที่ทำรายการแทน
+    let i = hasValDate ? 2 : 1; const desc = [];
+    while(i < t.length && !numRe.test(t[i])){ desc.push(t[i]); i++; }
+    const nums = [];
+    while(i < t.length && numRe.test(t[i])){ nums.push(t[i]); i++; }
+    if(nums.length < 2) return;
+    let chq = '', amtTxt = '';
+    if(nums.length >= 3){ chq = nums[nums.length-3]; amtTxt = nums[nums.length-2]; }
+    else { amtTxt = nums[0]; }
+    const amount = parseFloat(String(amtTxt).replace(/,/g,''));
+    if(isNaN(amount)) return;
+    const d = (hasValDate ? t[1] : t[0]).split('/');  // วันที่มีผล (dd/mm/yyyy)
+    let iso = d[2]+'-'+d[1]+'-'+d[0]; iso = fixBeYearIso(iso);
+    const descTxt = desc.join(' ');
+    const isChequeCredit = amount > 0 && /cheque|chq/i.test(descTxt) && !/autopost|sys\.?gen/i.test(descTxt);
+    if(!isChequeCredit){ skipped++; return; }
+    out.push({date: iso, desc: descTxt, chqNo: (chq.replace(/\D/g,'')), amount: Math.round(amount*100)/100});
+  });
+  return {rows: out, skipped: skipped};
+}
+async function extractPdfLines(file){
+  const pdfjs = await loadPdfJs();
+  const buf = await file.arrayBuffer();
+  const doc = await pdfjs.getDocument({data: buf}).promise;
+  const lines = [];
+  for(let pn=1; pn<=doc.numPages; pn++){
+    const page = await doc.getPage(pn);
+    const tc = await page.getTextContent();
+    const byY = {};
+    tc.items.forEach(function(it){
+      if(!it.str || !it.str.trim()) return;
+      const y = Math.round(it.transform[5]/3);
+      (byY[y] = byY[y] || []).push({x: it.transform[4], s: it.str.trim()});
+    });
+    Object.keys(byY).map(Number).sort(function(a,b){return b-a;}).forEach(function(y){
+      lines.push(byY[y].sort(function(a,b){return a.x-b.x;}).map(function(o){return o.s;}).join(' '));
+    });
+  }
+  return lines;
+}
+function normChqNo(v){ return String(v||'').replace(/\D/g,'').replace(/^0+/,''); }
+function chqNoMatches(a, b){
+  const x = normChqNo(a), y = normChqNo(b);
+  if(!x || !y) return false;
+  if(x === y) return true;
+  const short = x.length < y.length ? x : y, long_ = x.length < y.length ? y : x;
+  return short.length >= 6 && long_.endsWith(short);
+}
+function matchStatementRows(rows){
+  const dep = DB.checks.filter(function(c){ return c.status === 'deposited'; });
+  const used = new Set();
+  const res = rows.map(function(r){
+    const row = Object.assign({}, r, {kind:'none', checkId:'', cands:[], sel:false, note:''});
+    if(r.chqNo){
+      const byNo = dep.filter(function(c){ return chqNoMatches(c.checkNo, r.chqNo); });
+      const exact = byNo.filter(function(c){ return Math.abs(Number(c.amount)-r.amount) < 0.01 && !used.has(c.id); });
+      if(exact.length){ row.kind='ok'; row.checkId=exact[0].id; row.sel=true; used.add(exact[0].id); return row; }
+      if(byNo.length){ row.kind='diff'; row.checkId=byNo[0].id; row.note='ยอดในระบบ '+fmtMoney(byNo[0].amount)+' ไม่ตรงกับ statement'; return row; }
+      const other = DB.checks.find(function(c){ return chqNoMatches(c.checkNo, r.chqNo); });
+      row.kind='none';
+      if(other) row.note = other.status==='cleared' ? 'เช็คใบนี้ผ่านแล้วในระบบ' : 'เช็คใบนี้ยังอยู่ในสถานะ "รอนำเข้าธนาคาร"';
+      else row.note = 'ไม่พบเลขที่เช็คนี้ในระบบ';
+      return row;
+    }
+    row.kind='amount';
+    row.note='ใน statement ไม่มีเลขที่เช็ค — จับคู่ด้วยยอดเงิน';
+    return row;
+  });
+  // แถวที่ไม่มีเลขที่เช็ค จับคู่ด้วยยอดเงินกับเช็คที่ยังค้าง (หลังจากแถวมีเลขจับไปแล้ว)
+  res.forEach(function(row){
+    if(row.kind !== 'amount') return;
+    row.cands = dep.filter(function(c){ return !used.has(c.id) && Math.abs(Number(c.amount)-row.amount) < 0.01; }).map(function(c){ return c.id; });
+    if(row.cands.length === 1){ row.checkId = row.cands[0]; }
+    if(!row.cands.length){ row.kind='none'; row.note='ไม่มีเช็คค้างที่ยอดตรงกัน'; }
+  });
+  return res;
+}
+function openStatementModal(){
+  window.__stmt = null;
+  openModal(`
+    <div class="modal-header"><div class="modal-title">${peakIcon()} อัปโหลด statement เพื่อผ่านเช็ค</div><button class="modal-close" onclick="closeModal()">✕</button></div>
+    <div class="modal-body" id="stmtBody">
+      <div class="helper-text" style="margin:0 0 10px">เลือกไฟล์ PDF Transaction Report ของธนาคารกรุงเทพ ระบบจะอ่านเฉพาะรายการเช็คเข้า (Clearing Cheque Deposit) แล้วจับคู่กับเช็คที่อยู่ในแท็บ "ผ่านเช็ครับ" ให้คุณตรวจและกดยืนยันเอง — ไฟล์ไม่ถูกอัปโหลดไปที่ไหน อ่านในเครื่องนี้เท่านั้น</div>
+      <input type="file" id="stmtFile" accept="application/pdf,.pdf" onchange="onStatementFile(this)">
+      <div id="stmtResult" style="margin-top:14px"></div>
+    </div>
+    <div class="modal-footer" id="stmtFooter"><button class="btn btn-outline" onclick="closeModal()">ปิด</button></div>`);
+}
+async function onStatementFile(inp){
+  const f = inp.files && inp.files[0]; if(!f) return;
+  const box = document.getElementById('stmtResult');
+  box.innerHTML = '<div class="helper-text">กำลังอ่านไฟล์...</div>';
+  try{
+    const lines = await extractPdfLines(f);
+    const parsed = parseStatementLines(lines);
+    if(!parsed.rows.length){ box.innerHTML = '<div class="empty-state"><div>ไม่พบรายการเช็คเข้าในไฟล์นี้ (หรือรูปแบบไฟล์ไม่ตรงกับ statement ธนาคารกรุงเทพ)</div></div>'; return; }
+    window.__stmt = {rows: matchStatementRows(parsed.rows), skipped: parsed.skipped};
+    renderStatementResult();
+  }catch(e){
+    console.error(e);
+    box.innerHTML = '<div class="empty-state"><div>อ่านไฟล์ไม่สำเร็จ: '+escapeHtml(e.message||String(e))+'</div></div>';
+  }
+}
+function stmtCheckLabel(c){ return c ? ('<b>'+escapeHtml(c.checkNo||'-')+'</b> · '+escapeHtml(c.company||'')+' · ฿'+fmtMoney(c.amount)) : '-'; }
+function renderStatementResult(){
+  const st = window.__stmt; if(!st) return;
+  const box = document.getElementById('stmtResult'); if(!box) return;
+  const badge = {ok:'<span class="badge badge-status-cleared">✅ ตรงกัน</span>', diff:'<span class="badge badge-unpaid">⚠️ ยอดไม่ตรง</span>', amount:'<span class="badge badge-status-deposited">🔎 จับคู่ด้วยยอด</span>', none:'<span class="badge badge-unpaid">❌ ไม่พบ</span>'};
+  box.innerHTML = `
+    <div style="max-height:380px;overflow:auto;border:1px solid var(--border);border-radius:9px">
+    <table class="report-table" style="font-size:12.5px"><thead><tr><th></th><th>วันที่เงินเข้า</th><th>เลขที่เช็ค (statement)</th><th style="text-align:right">ยอด</th><th>ผลจับคู่</th><th>เช็คในระบบ</th></tr></thead><tbody>
+    ${st.rows.map(function(r,i){
+      const c = DB.checks.find(function(x){ return x.id===r.checkId; });
+      const canSel = !!r.checkId && (r.kind==='ok' || r.kind==='amount');
+      let sys = '';
+      if(r.kind==='amount' && r.cands.length>1){
+        sys = '<select onchange="stmtPick('+i+',this.value)"><option value="">— เลือกเช็ค —</option>'+r.cands.map(function(id){ const cc = DB.checks.find(function(x){return x.id===id;}); return '<option value="'+id+'" '+(r.checkId===id?'selected':'')+'>'+escapeHtml((cc.checkNo||'-')+' · '+(cc.company||''))+'</option>'; }).join('')+'</select>';
+      } else sys = c ? stmtCheckLabel(c) : '<span class="helper-text" style="margin:0">'+escapeHtml(r.note||'-')+'</span>';
+      return '<tr><td><input type="checkbox" '+(r.sel?'checked':'')+' '+(canSel?'':'disabled')+' onchange="stmtToggle('+i+',this.checked)"></td><td>'+fmtDate(r.date)+'</td><td>'+(r.chqNo?escapeHtml(r.chqNo):'-')+'</td><td style="text-align:right">'+fmtMoney(r.amount)+'</td><td>'+badge[r.kind]+(r.note&&r.kind!=='none'?'<br><span class="helper-text" style="margin:0;font-size:10.5px">'+escapeHtml(r.note)+'</span>':'')+'</td><td>'+sys+'</td></tr>';
+    }).join('')}
+    </tbody></table></div>
+    <div class="helper-text" style="margin:8px 0 0">ข้ามรายการอื่นที่ไม่ใช่เช็คเข้า ${st.skipped} รายการ (เงินสด เงินโอน เช็คจ่ายออก ฯลฯ) · ระบบจะติ๊กให้เฉพาะรายการที่ "ตรงกัน" ส่วนรายการอื่นต้องติ๊กเอง</div>`;
+  updateStatementFooter();
+}
+function updateStatementFooter(){
+  const st = window.__stmt; const ft = document.getElementById('stmtFooter'); if(!st||!ft) return;
+  const sel = st.rows.filter(function(r){ return r.sel && r.checkId; });
+  const total = sel.reduce(function(a,r){ return a + r.amount; }, 0);
+  ft.innerHTML = '<span style="margin-right:auto;font-weight:700">เลือก '+sel.length+' ใบ · ฿'+fmtMoney(total)+'</span><button class="btn btn-outline" onclick="closeModal()">ปิด</button><button class="btn btn-primary" '+(sel.length?'':'disabled')+' onclick="confirmStatementClear()">ยืนยันผ่านเช็ค '+sel.length+' ใบ</button>';
+}
+function stmtToggle(i, on){ const r = window.__stmt.rows[i]; if(r){ r.sel = !!on && !!r.checkId; } updateStatementFooter(); }
+function stmtPick(i, id){ const r = window.__stmt.rows[i]; if(!r) return; r.checkId = id; r.sel = !!id; renderStatementResult(); }
+async function confirmStatementClear(){
+  const st = window.__stmt; if(!st) return;
+  const picks = st.rows.filter(function(r){ return r.sel && r.checkId; });
+  const seen = new Set();
+  for(const r of picks){ if(seen.has(r.checkId)){ toast('มีเช็คในระบบถูกเลือกซ้ำกัน กรุณาตรวจอีกครั้ง', true); return; } seen.add(r.checkId); }
+  const items = picks.map(function(r){ return {c: DB.checks.find(function(x){return x.id===r.checkId;}), date: r.date}; }).filter(function(o){ return o.c && o.c.status==='deposited'; });
+  if(!items.length){ toast('ไม่มีรายการที่ผ่านได้', true); return; }
+  const before = items.map(function(o){ return {c:o.c, status:o.c.status, clearedDate:o.c.clearedDate, clearedAt:o.c.clearedAt}; });
+  items.forEach(function(o){ o.c.status='cleared'; o.c.clearedDate=o.date; o.c.clearedAt=Date.now(); });
+  try{ await saveChecks(); }
+  catch(e){ before.forEach(function(b){ b.c.status=b.status; b.c.clearedDate=b.clearedDate; b.c.clearedAt=b.clearedAt; }); toast('บันทึกไม่สำเร็จ กรุณาลองใหม่', true); return; }
+  items.forEach(function(o){ pushCheckUpsert(o.c); });
+  window.__stmt = null; closeModal(); renderShell();
+  toast('ผ่านเช็คตาม statement แล้ว '+items.length+' ใบ — ดูได้ที่แท็บ "ผ่านเช็ควันนี้" (แก้วันที่/ย้อนกลับได้)');
+}
+
+/* ===== มัดจำลูกค้า: ทะเบียนมัดจำ (บัญชีบันทึก) + ตัดมัดจำตอนบันทึกรายการขาย ===== */
+function canManageDeposits(){ return !!CURRENT && (CURRENT.role==='admin'||CURRENT.role==='supervisor'||CURRENT.role==='accounting'); }
+function r2(n){ return Math.round((Number(n)||0)*100)/100; }
+function depositUsed(d){ return r2((d.usages||[]).filter(u=>!u.removed).reduce((a,u)=>a+Number(u.amount||0),0)); }
+function depositRemaining(d){ return r2(Number(d.amount||0) - depositUsed(d)); }
+function normCust(n){ return String(n||'').toLowerCase().replace(/บริษัท|บจก\.?|หจก\.?|จำกัด|\(มหาชน\)|คุณ|\s|[.,()]/g,''); }
+function custNameMatches(a, b){
+  const x = normCust(a), y = normCust(b);
+  if(!x || !y) return false;
+  if(x.length < 2 || y.length < 2) return x===y;
+  return x.includes(y) || y.includes(x);
+}
+// มัดจำของรายการขายหนึ่งๆ (ใช้ข้อมูลจาก usages เป็นหลัก)
+function saleDepositUses(saleId){
+  const out = [];
+  DB.deposits.forEach(function(d){ (d.usages||[]).forEach(function(u){ if(u.saleId===saleId && !u.removed) out.push({depId:d.id, depNo:d.no, amount:Number(u.amount||0)}); }); });
+  return out;
+}
+function saleDepositLinesHtml(saleId){
+  const uses = saleDepositUses(saleId);
+  if(!uses.length) return '';
+  return '<br><span class="helper-text" style="margin:0;font-size:10.5px">🔖 ตัดมัดจำ '+uses.map(u=>escapeHtml(u.depNo||'-')+' ฿'+fmtMoney(u.amount)).join(', ')+'</span>';
+}
+function collectDepCuts(){
+  const cuts = window.__depCuts || {};
+  return Object.keys(cuts).map(function(id){
+    const d = DB.deposits.find(x=>x.id===id); const amt = r2(cuts[id]);
+    return (d && amt>0) ? {depId:id, depNo:d.no, amount:amt} : null;
+  }).filter(Boolean);
+}
+function validateDepCuts(f){
+  const cuts = f.depositCuts || [];
+  const editId = window.__editingSaleId;
+  for(const c of cuts){
+    const d = DB.deposits.find(x=>x.id===c.depId);
+    if(!d || d.cancelled) return {msg:'มัดจำเลขที่ '+c.depNo+' ถูกยกเลิกหรือไม่พบแล้ว', field:'depPickerBox'};
+    const own = (d.usages||[]).filter(u=>u.saleId===editId && !u.removed).reduce((a,u)=>a+Number(u.amount||0),0);
+    if(c.amount > r2(depositRemaining(d)+own) + 0.001) return {msg:'ตัดมัดจำเลขที่ '+c.depNo+' เกินยอดคงเหลือ (คงเหลือ ฿'+fmtMoney(r2(depositRemaining(d)+own))+')', field:'depPickerBox'};
+  }
+  const sum = r2(cuts.reduce((a,c)=>a+c.amount,0));
+  if(f.paymentType==='depcut'){
+    if(!cuts.length) return {msg:'เลือก "ตัดมัดจำ" แล้ว กรุณาเลือกมัดจำที่ต้องการตัด', field:'depPickerBox'};
+    if(Math.abs(sum - Number(f.amount)) > 0.001) return {msg:'ยอดมัดจำที่ตัด (฿'+fmtMoney(sum)+') ต้องเท่ากับยอดเงิน (฿'+fmtMoney(f.amount)+')', field:'depPickerBox'};
+  }
+  return null;
+}
+function refreshDepPicker(){
+  const box = document.getElementById('depPicker'); if(!box) return;
+  const custEl = document.getElementById('fCustomer');
+  const cust = custEl ? custEl.value : '';
+  const search = window.__depSearch || '';
+  const editId = window.__editingSaleId;
+  const cuts = window.__depCuts || {};
+  const list = DB.deposits.filter(function(d){
+    if(d.cancelled) return false;
+    const own = (d.usages||[]).filter(u=>u.saleId===editId && !u.removed).reduce((a,u)=>a+Number(u.amount||0),0);
+    if(r2(depositRemaining(d)+own) <= 0 && !(cuts[d.id]>0)) return false;
+    if(cuts[d.id]>0) return true;
+    return search ? (custNameMatches(d.customerName, search) || String(d.no||'').toLowerCase().includes(search.toLowerCase())) : custNameMatches(d.customerName, cust);
+  });
+  const total = r2(Object.keys(cuts).reduce((a,k)=>a+Number(cuts[k]||0),0));
+  box.innerHTML = `
+    <div style="border:1.5px solid ${list.length?'#E0B000':'var(--border)'};border-radius:12px;padding:12px;background:${list.length?'#FFFBEA':'transparent'}">
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center">
+        <b style="font-size:13.5px">🔖 ตัดมัดจำของลูกค้า</b>
+        <input type="text" id="depSearchInput" placeholder="ค้นหามัดจำ (ชื่อลูกค้า / เลขที่เอกสาร)" value="${escapeHtml(search)}" oninput="window.__depSearch=this.value;refreshDepPickerKeep()" style="max-width:260px;font-size:12.5px">
+      </div>
+      ${list.length ? `<div style="margin-top:8px">${list.map(function(d){
+        const own = (d.usages||[]).filter(u=>u.saleId===editId && !u.removed).reduce((a,u)=>a+Number(u.amount||0),0);
+        const avail = r2(depositRemaining(d)+own);
+        const v = cuts[d.id] > 0 ? cuts[d.id] : '';
+        return `<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px;flex-wrap:wrap">
+          <span><b>${escapeHtml(d.no||'-')}</b> · ${escapeHtml(d.customerName||'')}<br><span class="helper-text" style="margin:0">รับเมื่อ ${fmtDate(d.date)} · ยอดเดิม ฿${fmtMoney(d.amount)} · <b>คงเหลือ ฿${fmtMoney(avail)}</b></span></span>
+          <span style="display:flex;gap:6px;align-items:center"><input type="number" step="0.01" min="0" max="${avail}" placeholder="0.00" value="${v}" style="width:110px" oninput="setDepCut('${d.id}',this.value)"><button type="button" class="btn btn-outline btn-sm" onclick="setDepCut('${d.id}',${avail});refreshDepPickerKeep()">ตัดทั้งหมด</button></span>
+        </div>`; }).join('')}</div>` : `<div class="helper-text" style="margin:8px 0 0">${(cust||search)?'ไม่พบมัดจำคงเหลือของลูกค้านี้ (ถ้าลูกค้ามีมัดจำ ให้ฝ่ายบัญชีบันทึกในแท็บ "มัดจำลูกค้า" ก่อน หรือลองค้นหาด้วยชื่อ/เลขที่เอกสาร)':'พิมพ์ชื่อลูกค้า ระบบจะแสดงมัดจำที่ค้างอยู่ให้เลือกตัด'}</div>`}
+      <div id="depCutSummary" class="helper-text" style="margin:8px 0 0;${total>0?'font-weight:700;color:var(--ink)':''}">${total>0?'ตัดมัดจำรวม ฿'+fmtMoney(total)+' — ช่อง "ยอดเงิน" ด้านบนให้ใส่ยอดที่ลูกค้าจ่ายเพิ่มจริงวันนี้ ถ้าตัดมัดจำจนครบทั้งบิล ให้เลือกประเภท "ตัดมัดจำ" และใส่ยอดเท่ากับยอดมัดจำที่ตัด':'ไม่ได้ตัดมัดจำ'}</div>
+    </div>`;
+}
+function refreshDepPickerKeep(){
+  const el = document.getElementById('depSearchInput');
+  const pos = el && typeof el.selectionStart==='number' ? el.selectionStart : null;
+  refreshDepPicker();
+  const el2 = document.getElementById('depSearchInput');
+  if(el2 && document.activeElement && document.activeElement.id==='depSearchInput'){ /* keep */ }
+  if(el2 && el){ el2.focus(); if(pos!==null){ try{ el2.setSelectionRange(pos,pos); }catch(e){} } }
+}
+function setDepCut(id, val){
+  window.__depCuts = window.__depCuts || {};
+  const n = r2(val);
+  if(n>0) window.__depCuts[id] = n; else delete window.__depCuts[id];
+  const total = r2(Object.keys(window.__depCuts).reduce((a,k)=>a+Number(window.__depCuts[k]||0),0));
+  const sm = document.getElementById('depCutSummary');
+  if(sm) sm.textContent = total>0 ? 'ตัดมัดจำรวม ฿'+fmtMoney(total)+' — ช่อง "ยอดเงิน" ด้านบนให้ใส่ยอดที่ลูกค้าจ่ายเพิ่มจริงวันนี้ ถ้าตัดมัดจำจนครบทั้งบิล ให้เลือกประเภท "ตัดมัดจำ" และใส่ยอดเท่ากับยอดมัดจำที่ตัด' : 'ไม่ได้ตัดมัดจำ';
+}
+// บันทึกการตัดมัดจำของรายการขาย (แทนที่ของเดิมถ้าเป็นการแก้ไข)
+async function applySaleDepositCuts(sale, cuts){
+  const touched = new Set();
+  DB.deposits.forEach(function(d){ (d.usages||[]).forEach(function(u){ if(u.saleId===sale.id && !u.removed){ u.removed = true; u.removedReason = 'edit'; u.removedAt = Date.now(); touched.add(d.id); } }); });
+  (cuts||[]).forEach(function(c){
+    const d = DB.deposits.find(x=>x.id===c.depId); if(!d) return;
+    d.usages = d.usages || [];
+    d.usages.push({id:uid(), saleId:sale.id, billNo:sale.billNo, saleDate:sale.date, amount:c.amount, by:CURRENT.name, at:Date.now(), removed:false});
+    touched.add(d.id);
+  });
+  if(!touched.size) return;
+  try{ await saveDeposits(); }catch(e){ console.error('saveDeposits failed', e); toast('บันทึกการตัดมัดจำในเครื่องไม่สำเร็จ', true); }
+  touched.forEach(function(id){ const d = DB.deposits.find(x=>x.id===id); if(d) pushDepositUpsert(d); });
+}
+async function setSaleDepositUsesRemoved(saleId, removed){
+  const touched = [];
+  DB.deposits.forEach(function(d){ let ch = false; (d.usages||[]).forEach(function(u){
+    if(u.saleId!==saleId) return;
+    if(removed && !u.removed){ u.removed = true; u.removedReason = 'sale'; u.removedAt = Date.now(); ch = true; }
+    else if(!removed && u.removed && u.removedReason==='sale'){ u.removed = false; u.removedReason = ''; ch = true; }
+  }); if(ch) touched.push(d); });
+  if(!touched.length) return false;
+  try{ await saveDeposits(); }catch(e){}
+  touched.forEach(function(d){ pushDepositUpsert(d); });
+  return true;
+}
+
+/* ---- แท็บ "มัดจำลูกค้า" (บัญชี/แอดมิน) ---- */
+let DEP_FILTER = 'open';
+function renderTab4(){
+  const q = (window.__depQ || '');
+  let list = DB.deposits.slice();
+  if(q.trim()) list = list.filter(d=>custNameMatches(d.customerName, q) || String(d.no||'').toLowerCase().includes(q.trim().toLowerCase()));
+  const st = function(d){ return d.cancelled ? 'cancelled' : (depositRemaining(d) <= 0.001 ? 'used' : 'open'); };
+  const counts = {open:0, used:0, cancelled:0};
+  DB.deposits.forEach(d=>{ counts[st(d)]++; });
+  if(DEP_FILTER!=='all') list = list.filter(d=>st(d)===DEP_FILTER);
+  list.sort((a,b)=> (a.date<b.date?1:-1));
+  const openTotal = r2(DB.deposits.filter(d=>st(d)==='open').reduce((a,d)=>a+depositRemaining(d),0));
+  return `
+    <div class="no-print" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+      <div class="pill-tabs">
+        <button class="pill-tab ${DEP_FILTER==='open'?'active':''}" onclick="DEP_FILTER='open';renderShell()">ยังมีคงเหลือ (${counts.open})</button>
+        <button class="pill-tab ${DEP_FILTER==='used'?'active':''}" onclick="DEP_FILTER='used';renderShell()">ใช้หมดแล้ว (${counts.used})</button>
+        <button class="pill-tab ${DEP_FILTER==='cancelled'?'active':''}" onclick="DEP_FILTER='cancelled';renderShell()">ยกเลิก (${counts.cancelled})</button>
+        <button class="pill-tab ${DEP_FILTER==='all'?'active':''}" onclick="DEP_FILTER='all';renderShell()">ทั้งหมด</button>
+      </div>
+      <input type="text" id="depQ" placeholder="ค้นหาชื่อลูกค้า / เลขที่เอกสาร" value="${escapeHtml(q)}" oninput="window.__depQ=this.value;renderShellKeepFocus()" style="min-width:220px">
+    </div>
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">${peakIcon()} ทะเบียนมัดจำลูกค้า <span class="helper-text" style="margin:0 0 0 8px">มัดจำคงเหลือรวม ฿${fmtMoney(openTotal)}</span></div>
+        <button class="btn btn-primary btn-sm no-print" onclick="openDepositForm()">+ บันทึกมัดจำ</button>
+      </div>
+      ${list.length ? `<div class="table-wrap"><table class="report-table"><thead><tr><th>เลขที่เอกสาร</th><th>ลูกค้า</th><th>วันที่รับ</th><th>รับด้วย</th><th style="text-align:right">ยอดมัดจำ</th><th style="text-align:right">ตัดแล้ว</th><th style="text-align:right">คงเหลือ</th><th>การตัด</th><th class="no-print"></th></tr></thead><tbody>
+        ${list.map(function(d){
+          const used = depositUsed(d), rem = depositRemaining(d);
+          const mlabel = ({cash:'เงินสด',transfer:'โอน',check:'เช็ค'})[d.method]||'-';
+          const uses = (d.usages||[]).filter(u=>!u.removed);
+          return `<tr${d.cancelled?' style="opacity:.6"':''}>
+            <td><b>${escapeHtml(d.no||'-')}</b>${d.cancelled?` <span class="badge badge-unpaid" style="font-size:10px">ยกเลิก</span>`:(rem<=0.001?` <span class="badge badge-status-cleared" style="font-size:10px">ใช้หมดแล้ว</span>`:'')}${d.note?`<br><span class="helper-text" style="margin:0">${escapeHtml(d.note)}</span>`:''}${d.cancelled&&d.cancelReason?`<br><span class="helper-text" style="margin:0">เหตุผล: ${escapeHtml(d.cancelReason)}</span>`:''}</td>
+            <td>${escapeHtml(d.customerName||'')}</td>
+            <td>${fmtDate(d.date)}</td><td>${mlabel}</td>
+            <td style="text-align:right">${fmtMoney(d.amount)}</td>
+            <td style="text-align:right">${fmtMoney(used)}</td>
+            <td style="text-align:right;font-weight:700">${fmtMoney(rem)}</td>
+            <td style="font-size:12px">${uses.length ? uses.map(u=>`${escapeHtml(u.billNo||'-')} ฿${fmtMoney(u.amount)} <span class="helper-text" style="margin:0;font-size:10.5px">(${fmtDate(u.saleDate)} · ${escapeHtml(u.by||'')})</span> <a href="#" class="no-print" onclick="removeDepositUse('${d.id}','${u.id}');return false" title="ยกเลิกการตัดนี้" style="color:var(--red)">✕</a>`).join('<br>') : '<span class="helper-text" style="margin:0">ยังไม่ได้ตัด</span>'}</td>
+            <td class="no-print" style="white-space:nowrap">
+              ${!d.cancelled?`<button class="btn btn-outline btn-sm" onclick="openDepositForm('${d.id}')">แก้ไข</button> <button class="btn btn-ghost btn-sm" onclick="openCancelDeposit('${d.id}')">ยกเลิก</button>`:`<button class="btn btn-ghost btn-sm" onclick="restoreDeposit('${d.id}')">คืนสถานะ</button>`}
+            </td></tr>`; }).join('')}
+      </tbody></table></div>` : `<div class="empty-state">${peakIcon(26)}<div>ไม่มีรายการ</div></div>`}
+    </div>`;
+}
+function openDepositForm(id){
+  const d = id ? DB.deposits.find(x=>x.id===id) : null;
+  window.__editingDepId = d ? d.id : null;
+  const used = d ? depositUsed(d) : 0;
+  openModal(`
+    <div class="modal-header"><div class="modal-title">${peakIcon()} ${d?'แก้ไขมัดจำ':'บันทึกมัดจำลูกค้า'}</div><button class="modal-close" onclick="closeModal()">✕</button></div>
+    <div class="modal-body"><div class="form-grid">
+      <div class="field"><label>เลขที่เอกสารมัดจำ</label><input type="text" id="dNo" placeholder="เช่น DP0001" value="${escapeHtml(d?d.no:'')}"></div>
+      <div class="field"><label>วันที่รับมัดจำ</label><input type="date" id="dDate" value="${d?d.date:todayStr()}"></div>
+      <div class="field full"><label>ชื่อลูกค้า</label><input type="text" id="dCust" placeholder="ชื่อลูกค้า" value="${escapeHtml(d?d.customerName:'')}"></div>
+      <div class="field"><label>ยอดมัดจำ (บาท)</label><input type="number" id="dAmt" step="0.01" placeholder="0.00" value="${d?d.amount:''}">${used>0?`<span class="helper-text">ตัดไปแล้ว ฿${fmtMoney(used)} — ลดยอดต่ำกว่านี้ไม่ได้</span>`:''}</div>
+      <div class="field"><label>รับด้วย</label><select id="dMethod"><option value="cash" ${d&&d.method==='cash'?'selected':''}>เงินสด</option><option value="transfer" ${d&&d.method==='transfer'?'selected':''}>โอน</option><option value="check" ${d&&d.method==='check'?'selected':''}>เช็ค</option></select></div>
+      <div class="field full"><label>หมายเหตุ <span class="helper-text" style="margin:0;display:inline">(ไม่บังคับ)</span></label><input type="text" id="dNote" value="${escapeHtml(d?(d.note||''):'')}"></div>
+    </div></div>
+    <div class="modal-footer"><button class="btn btn-outline" onclick="closeModal()">ยกเลิก</button><button class="btn btn-primary" onclick="submitDeposit()">${d?'บันทึกการแก้ไข':'บันทึก'}</button></div>`);
+}
+async function submitDeposit(){
+  if(!canManageDeposits()){ toast('เฉพาะบัญชี/แอดมินเท่านั้น', true); return; }
+  const g = id => (document.getElementById(id)||{}).value || '';
+  const no = g('dNo').trim(), cust = g('dCust').trim(), amt = r2(g('dAmt')), date = g('dDate') || todayStr();
+  if(!no){ toast('กรุณากรอกเลขที่เอกสารมัดจำ', true); flagInvalidField('dNo'); return; }
+  if(!cust){ toast('กรุณากรอกชื่อลูกค้า', true); flagInvalidField('dCust'); return; }
+  if(!(amt>0)){ toast('กรุณากรอกยอดมัดจำให้ถูกต้อง', true); flagInvalidField('dAmt'); return; }
+  const editId = window.__editingDepId;
+  const dup = DB.deposits.find(x=>x.id!==editId && !x.cancelled && String(x.no).trim().toLowerCase()===no.toLowerCase());
+  if(dup){ toast('เลขที่เอกสารนี้มีอยู่แล้ว ('+dup.customerName+')', true); flagInvalidField('dNo'); return; }
+  let d;
+  if(editId){
+    d = DB.deposits.find(x=>x.id===editId); if(!d) return;
+    if(amt < depositUsed(d) - 0.001){ toast('ยอดมัดจำต่ำกว่ายอดที่ตัดไปแล้ว (฿'+fmtMoney(depositUsed(d))+')', true); flagInvalidField('dAmt'); return; }
+    d.no = no; d.customerName = cust; d.amount = amt; d.date = date; d.method = g('dMethod'); d.note = g('dNote').trim();
+  } else {
+    d = {id:uid(), no, customerName:cust, amount:amt, date, method:g('dMethod'), note:g('dNote').trim(), enteredBy:CURRENT.name, enteredById:CURRENT.id, createdAt:Date.now(), cancelled:false, usages:[]};
+    DB.deposits.push(d);
+  }
+  try{ await saveDeposits(); }catch(e){ toast('บันทึกไม่สำเร็จ กรุณาลองใหม่', true); return; }
+  pushDepositUpsert(d);
+  window.__editingDepId = null; closeModal(); renderShell(); toast('บันทึกมัดจำเรียบร้อย');
+}
+function openCancelDeposit(id){
+  const d = DB.deposits.find(x=>x.id===id); if(!d) return;
+  if(depositUsed(d) > 0){ toast('มัดจำใบนี้มีการตัดไปแล้ว ต้องกด ✕ ยกเลิกการตัดทุกรายการก่อน จึงจะยกเลิกมัดจำได้', true); return; }
+  openModal(`
+    <div class="modal-header"><div class="modal-title">ยกเลิกมัดจำ ${escapeHtml(d.no)}</div><button class="modal-close" onclick="closeModal()">✕</button></div>
+    <div class="modal-body"><div class="field"><label>เหตุผล</label><input type="text" id="depCancelReason" placeholder="เช่น คืนเงินลูกค้า / บันทึกผิด"></div></div>
+    <div class="modal-footer"><button class="btn btn-outline" onclick="closeModal()">ปิด</button><button class="btn btn-primary" onclick="confirmCancelDeposit('${id}')">ยืนยันยกเลิก</button></div>`);
+}
+async function confirmCancelDeposit(id){
+  const d = DB.deposits.find(x=>x.id===id); if(!d) return;
+  const reason = (document.getElementById('depCancelReason')||{}).value.trim();
+  if(!reason){ toast('กรุณาระบุเหตุผล', true); flagInvalidField('depCancelReason'); return; }
+  d.cancelled = true; d.cancelReason = reason; d.cancelledBy = CURRENT.name; d.cancelledAt = Date.now();
+  try{ await saveDeposits(); }catch(e){ d.cancelled=false; toast('บันทึกไม่สำเร็จ', true); return; }
+  pushDepositUpsert(d); closeModal(); renderShell(); toast('ยกเลิกมัดจำแล้ว');
+}
+async function restoreDeposit(id){
+  const d = DB.deposits.find(x=>x.id===id); if(!d) return;
+  d.cancelled = false; d.cancelReason = '';
+  try{ await saveDeposits(); }catch(e){ toast('บันทึกไม่สำเร็จ', true); return; }
+  pushDepositUpsert(d); renderShell(); toast('คืนสถานะมัดจำแล้ว');
+}
+async function removeDepositUse(depId, useId){
+  if(!canManageDeposits()) return;
+  const d = DB.deposits.find(x=>x.id===depId); if(!d) return;
+  const u = (d.usages||[]).find(x=>x.id===useId); if(!u) return;
+  if(!confirm('ยกเลิกการตัดมัดจำ '+d.no+' ในบิล '+(u.billNo||'-')+' ฿'+fmtMoney(u.amount)+' ? ยอดจะกลับเป็นคงเหลือ')) return;
+  u.removed = true; u.removedReason = 'manual'; u.removedAt = Date.now();
+  try{ await saveDeposits(); }catch(e){ u.removed=false; toast('บันทึกไม่สำเร็จ', true); return; }
+  pushDepositUpsert(d); renderShell(); toast('ยกเลิกการตัดแล้ว');
+}
 function bulkSelectedChecks(st){
   const status = st || (CHECK_VIEW==='today' ? 'cleared' : 'deposited');
   return DB.checks.filter(c=>c.status===status && window.__t3Sel.has(c.id));
