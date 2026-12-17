@@ -467,7 +467,7 @@ tr:hover td{background:var(--surface-soft);}
 // ระบบเช็คเวอร์ชันอัตโนมัติ — แก้ปัญหาเบราว์เซอร์บางเครื่อง (โดยเฉพาะมือถือ)
 // จำหน้าเว็บเก่าค้างไว้ไม่ยอมโหลดใหม่ แม้จะอัปเดตไฟล์บน GitHub แล้วก็ตาม
 // ทำงานทุกครั้งที่เปิดหน้า โดยไม่ต้องให้ใครกดล้างแคชเองอีกต่อไป
-const APP_VERSION = 'sst-build-20261217-52';
+const APP_VERSION = 'sst-build-20261217-53';
 (function checkForUpdate(){
   try{
     fetch(location.pathname + '?_cachebust=' + Date.now(), {cache:'no-store'})
@@ -3148,21 +3148,24 @@ function toggleDepSlipRemove(i, on){
   if(on) window.__slipRemove.push(u);
 }
 async function uploadSlipsForDeposit(dep, images){
-  if(!APPS_SCRIPT_URL || !images || !images.length) return true;
-  const urls = []; let failed = 0;
+  if(!images || !images.length) return true;
+  if(!APPS_SCRIPT_URL){ toast('ยังไม่ได้เชื่อมต่อ Google Sheets/Drive จึงอัปโหลดใบโอนไม่ได้', true); return false; }
+  const urls = []; let failed = 0; let lastErr = '';
+  toast('กำลังอัปโหลดใบโอนขึ้น Drive...');
   for(let i=0;i<images.length;i++){
     try{
       const res = await fetch(APPS_SCRIPT_URL, { method:'POST', body: JSON.stringify({ action:'saveSlipImage', data:{
         base64: images[i].split(',')[1], filename: 'มัดจำ_'+(dep.no||'dep')+'_'+dep.id+'_'+(i+1)+'.jpg', date: dep.date, monthYearThai: thaiMonthYearFolder(dep.date) }}) });
       const json = await res.json();
-      if(json && json.ok && json.url) urls.push(json.url); else failed++;
-    }catch(e){ console.error('uploadSlipsForDeposit failed', e); failed++; }
+      if(json && json.ok && json.url) urls.push(json.url); else { failed++; lastErr = (json && json.error) ? json.error : 'เซิร์ฟเวอร์ไม่ส่งลิงก์รูปกลับมา'; }
+    }catch(e){ console.error('uploadSlipsForDeposit failed', e); failed++; lastErr = (e && e.message) ? e.message : 'เชื่อมต่อไม่สำเร็จ'; }
   }
   if(urls.length){
     const cur = DB.deposits.find(x=>x.id===dep.id);
     if(cur){ cur.slipUrl = slipUrlList(cur.slipUrl).concat(urls).join('|'); try{ await saveDeposits(); }catch(e){} await pushDepositUpsert(cur); renderShell(); }
   }
-  if(failed) toast('บันทึกมัดจำแล้ว แต่ใบโอน '+failed+' รูปอัปโหลดไม่สำเร็จ — กด "แก้ไข" แล้วแนบใหม่', true);
+  if(failed) toast('บันทึกมัดจำแล้ว แต่ใบโอน '+failed+' รูปอัปโหลดไม่สำเร็จ ('+lastErr+') — กด "แก้ไข" แล้วแนบใหม่', true);
+  else if(urls.length) toast('อัปโหลดใบโอนขึ้น Drive เรียบร้อย — ดูรูปได้ที่ลิงก์ 📎 ใบโอน');
   return failed===0;
 }
 async function removeSlipsFromDeposit(id, urls){
