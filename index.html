@@ -467,7 +467,7 @@ tr:hover td{background:var(--surface-soft);}
 // ระบบเช็คเวอร์ชันอัตโนมัติ — แก้ปัญหาเบราว์เซอร์บางเครื่อง (โดยเฉพาะมือถือ)
 // จำหน้าเว็บเก่าค้างไว้ไม่ยอมโหลดใหม่ แม้จะอัปเดตไฟล์บน GitHub แล้วก็ตาม
 // ทำงานทุกครั้งที่เปิดหน้า โดยไม่ต้องให้ใครกดล้างแคชเองอีกต่อไป
-const APP_VERSION = 'sst-build-20261218-55';
+const APP_VERSION = 'sst-build-20261218-56';
 (function checkForUpdate(){
   try{
     fetch(location.pathname + '?_cachebust=' + Date.now(), {cache:'no-store'})
@@ -2750,14 +2750,27 @@ function loadPdfJs(){
   return window.__pdfjsLoading;
 }
 // แปลงข้อความใน PDF เป็นรายการ (ใช้ได้กับ statement ของธนาคารกรุงเทพที่มีคอลัมน์ วันที่ / วันที่มีผล / รายการ / เลขที่เช็ค / เดบิต / เครดิต / ยอดคงเหลือ)
+const TH_MONTHS = {'ม.ค.':1,'ก.พ.':2,'มี.ค.':3,'เม.ย.':4,'พ.ค.':5,'มิ.ย.':6,'ก.ค.':7,'ส.ค.':8,'ก.ย.':9,'ต.ค.':10,'พ.ย.':11,'ธ.ค.':12};
 function parseStatementLines(lines){
   const out = []; let skipped = 0;
   const numRe = /^-?[\d,]+(\.\d+)?$/;
+  const dmyRe = /^\d{2}\/\d{2}\/\d{4}$/;
+  // อ่านวันที่ได้ 2 รูปแบบ: 17/12/2026 (ธนาคารกรุงเทพ) และ 17 ธ.ค. 2569 (แบบภาษาไทย)
+  function readDate(t, i){
+    if(dmyRe.test(t[i]||'')){ const d = t[i].split('/'); return {iso: fixBeYearIso(d[2]+'-'+d[1]+'-'+d[0]), next: i+1}; }
+    if(/^\d{1,2}$/.test(t[i]||'') && TH_MONTHS[t[i+1]] && /^\d{4}$/.test(t[i+2]||'')){
+      const mm = String(TH_MONTHS[t[i+1]]).padStart(2,'0'), dd = String(t[i]).padStart(2,'0');
+      return {iso: fixBeYearIso(t[i+2]+'-'+mm+'-'+dd), next: i+3};
+    }
+    return null;
+  }
   lines.forEach(function(line){
-    const t = line.split(/\s+/).filter(Boolean);
-    if(t.length < 4 || !/^\d{2}\/\d{2}\/\d{4}$/.test(t[0])) return;
-    const hasValDate = /^\d{2}\/\d{2}\/\d{4}$/.test(t[1]);   // บางแถว PDF แยกวันที่มีผลไปอยู่อีกบรรทัด ให้ใช้วันที่ทำรายการแทน
-    let i = hasValDate ? 2 : 1; const desc = [];
+    const norm = line.replace(/\s+\./g,'.').replace(/\.\s+(?=[ก-ฮ])/g,'.');
+    const t = norm.split(/\s+/).filter(Boolean);
+    const d1 = readDate(t, 0); if(!d1) return;
+    const d2 = readDate(t, d1.next);   // บางแถวไม่มีวันที่มีผลในบรรทัดเดียวกัน ให้ใช้วันที่ทำรายการแทน
+    let i = d2 ? d2.next : d1.next; const iso = d2 ? d2.iso : d1.iso;
+    const desc = [];
     while(i < t.length && !numRe.test(t[i])){ desc.push(t[i]); i++; }
     const nums = [];
     while(i < t.length && numRe.test(t[i])){ nums.push(t[i]); i++; }
@@ -2767,10 +2780,11 @@ function parseStatementLines(lines){
     else { amtTxt = nums[0]; }
     const amount = parseFloat(String(amtTxt).replace(/,/g,''));
     if(isNaN(amount)) return;
-    const d = (hasValDate ? t[1] : t[0]).split('/');  // วันที่มีผล (dd/mm/yyyy)
-    let iso = d[2]+'-'+d[1]+'-'+d[0]; iso = fixBeYearIso(iso);
     const descTxt = desc.join(' ');
-    const isChequeCredit = amount > 0 && /cheque|chq/i.test(descTxt) && !/autopost|sys\.?gen/i.test(descTxt);
+    const compact = desc.join('').replace(/\s/g,'');
+    const enCheque = /cheque|chq/i.test(compact) && !/autopost|sys\.?gen/i.test(compact);
+    const thCheque = /เช็ค/.test(compact) && !/ตัดเช็ค|จ่ายเช็ค|หักเช็ค|เช็คจ่าย/.test(compact);
+    const isChequeCredit = amount > 0 && (enCheque || thCheque);
     if(!isChequeCredit){ skipped++; return; }
     out.push({date: iso, desc: descTxt, chqNo: (chq.replace(/\D/g,'')), amount: Math.round(amount*100)/100});
   });
@@ -2838,7 +2852,7 @@ function openStatementModal(){
   openModal(`
     <div class="modal-header"><div class="modal-title">${peakIcon()} อัปโหลด statement เพื่อผ่านเช็ค</div><button class="modal-close" onclick="closeModal()">✕</button></div>
     <div class="modal-body" id="stmtBody">
-      <div class="helper-text" style="margin:0 0 10px">เลือกไฟล์ PDF Transaction Report ของธนาคารกรุงเทพ ระบบจะอ่านเฉพาะรายการเช็คเข้า (Clearing Cheque Deposit) แล้วจับคู่กับเช็คที่อยู่ในแท็บ "ผ่านเช็ครับ" ให้คุณตรวจและกดยืนยันเอง — ไฟล์ไม่ถูกอัปโหลดไปที่ไหน อ่านในเครื่องนี้เท่านั้น</div>
+      <div class="helper-text" style="margin:0 0 10px">เลือกไฟล์ PDF statement จากธนาคาร ระบบจะอ่านเฉพาะรายการเช็คเข้า (เช่น Clearing Cheque Deposit หรือ ฝากเช็คเรียกเก็บ) แล้วจับคู่กับเช็คที่อยู่ในแท็บ "ผ่านเช็ครับ" ให้คุณตรวจและกดยืนยันเอง — ไฟล์ไม่ถูกอัปโหลดไปที่ไหน อ่านในเครื่องนี้เท่านั้น</div>
       <input type="file" id="stmtFile" accept="application/pdf,.pdf" onchange="onStatementFile(this)">
       <div id="stmtResult" style="margin-top:14px"></div>
     </div>
