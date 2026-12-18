@@ -467,7 +467,7 @@ tr:hover td{background:var(--surface-soft);}
 // ระบบเช็คเวอร์ชันอัตโนมัติ — แก้ปัญหาเบราว์เซอร์บางเครื่อง (โดยเฉพาะมือถือ)
 // จำหน้าเว็บเก่าค้างไว้ไม่ยอมโหลดใหม่ แม้จะอัปเดตไฟล์บน GitHub แล้วก็ตาม
 // ทำงานทุกครั้งที่เปิดหน้า โดยไม่ต้องให้ใครกดล้างแคชเองอีกต่อไป
-const APP_VERSION = 'sst-build-20261217-53';
+const APP_VERSION = 'sst-build-20261218-54';
 (function checkForUpdate(){
   try{
     fetch(location.pathname + '?_cachebust=' + Date.now(), {cache:'no-store'})
@@ -2925,7 +2925,10 @@ function saleDepositUses(saleId){
 function saleDepositLinesHtml(saleId){
   const uses = saleDepositUses(saleId);
   if(!uses.length) return '';
-  return '<br><span class="helper-text" style="margin:0;font-size:10.5px">🔖 ตัดมัดจำ '+uses.map(u=>escapeHtml(u.depNo||'-')+' ฿'+fmtMoney(u.amount)).join(', ')+'</span>';
+  return '<br><span class="helper-text" style="margin:0;font-size:10.5px">🔖 ตัดมัดจำ '+uses.map(function(u){
+    const d = DB.deposits.find(x=>x.id===u.depId);
+    return escapeHtml(u.depNo||'-')+' ฿'+fmtMoney(u.amount)+(d?' <span style="opacity:.85">('+depPayInfoHtml(d)+')</span>':'');
+  }).join('<br>')+'</span>';
 }
 function collectDepCuts(){
   const cuts = window.__depCuts || {};
@@ -2976,7 +2979,7 @@ function refreshDepPicker(){
         const avail = r2(depositRemaining(d)+own);
         const v = cuts[d.id] > 0 ? cuts[d.id] : '';
         return `<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px;flex-wrap:wrap">
-          <span><b>${escapeHtml(d.no||'-')}</b> · ${escapeHtml(d.customerName||'')}<br><span class="helper-text" style="margin:0">รับเมื่อ ${fmtDate(d.date)} · ยอดเดิม ฿${fmtMoney(d.amount)} · <b>คงเหลือ ฿${fmtMoney(avail)}</b></span></span>
+          <span><b>${escapeHtml(d.no||'-')}</b> · ${escapeHtml(d.customerName||'')}<br><span class="helper-text" style="margin:0">รับเมื่อ ${fmtDate(d.date)} · ยอดเดิม ฿${fmtMoney(d.amount)} · <b>คงเหลือ ฿${fmtMoney(avail)}</b><br>${depPayInfoHtml(d)}</span></span>
           <span style="display:flex;gap:6px;align-items:center"><input type="number" step="0.01" min="0" max="${avail}" placeholder="0.00" value="${v}" style="width:110px" oninput="setDepCut('${d.id}',this.value)"><button type="button" class="btn btn-outline btn-sm" onclick="setDepCut('${d.id}',${avail});refreshDepPickerKeep()">ตัดทั้งหมด</button></span>
         </div>`; }).join('')}</div>` : `<div class="helper-text" style="margin:8px 0 0">${(cust||search)?'ไม่พบมัดจำคงเหลือของลูกค้านี้ (ถ้าลูกค้ามีมัดจำ ให้ฝ่ายบัญชีบันทึกในแท็บ "มัดจำลูกค้า" ก่อน หรือลองค้นหาด้วยชื่อ/เลขที่เอกสาร)':'พิมพ์ชื่อลูกค้า ระบบจะแสดงมัดจำที่ค้างอยู่ให้เลือกตัด'}</div>`}
       <div id="depCutSummary" class="helper-text" style="margin:8px 0 0;${total>0?'font-weight:700;color:var(--ink)':''}">${total>0?'ตัดมัดจำรวม ฿'+fmtMoney(total)+' — ช่อง "ยอดเงิน" ด้านบนให้ใส่ยอดที่ลูกค้าจ่ายเพิ่มจริงวันนี้ ถ้าตัดมัดจำจนครบทั้งบิล ให้เลือกประเภท "ตัดมัดจำ" และใส่ยอดเท่ากับยอดมัดจำที่ตัด':'ไม่ได้ตัดมัดจำ'}</div>
@@ -3077,6 +3080,21 @@ const DEP_METHODS = [
   {id:'check', label:'เช็ค', icon:'🧾'},
   {id:'credit_card', label:'บัตรเครดิต', icon:'💳'},
 ];
+function depPayInfoHtml(d){
+  // สรุปว่าบัญชีบันทึกมัดจำใบนี้รับมาด้วยช่องทางไหน (วิธีชำระ ธนาคาร ใบโอน เช็ค ผู้บันทึก)
+  const parts = [];
+  parts.push(depMethodLabel(d.method));
+  if(d.bank) parts.push(escapeHtml(d.bank));
+  if(d.method==='check' && d.checkId){
+    const c = DB.checks.find(x=>x.id===d.checkId);
+    if(c) parts.push('เช็คเลขที่ '+escapeHtml(c.checkNo||'-')+(c.checkDate?' ครบกำหนด '+fmtDate(c.checkDate):''));
+  }
+  let html = parts.join(' · ');
+  if(d.slipUrl) html += ' · ' + slipUrlList(d.slipUrl).map((u,i,arr)=>`<a href="${escapeHtml(u)}" target="_blank" onclick="event.stopPropagation()">📎 ดูใบโอน${arr.length>1?' '+(i+1):''}</a>`).join(' ');
+  else if(d.method==='transfer') html += ' · <span style="color:var(--red)">ยังไม่มีรูปใบโอน</span>';
+  if(d.enteredBy) html += ' · บัญชีบันทึก: '+escapeHtml(d.enteredBy);
+  return html;
+}
 function depMethodLabel(m){ const x = DEP_METHODS.find(k=>k.id===m); return x ? x.icon+' '+x.label : '-'; }
 function openDepositForm(id){
   const d = id ? DB.deposits.find(x=>x.id===id) : null;
