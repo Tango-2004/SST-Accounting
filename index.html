@@ -467,7 +467,7 @@ tr:hover td{background:var(--surface-soft);}
 // ระบบเช็คเวอร์ชันอัตโนมัติ — แก้ปัญหาเบราว์เซอร์บางเครื่อง (โดยเฉพาะมือถือ)
 // จำหน้าเว็บเก่าค้างไว้ไม่ยอมโหลดใหม่ แม้จะอัปเดตไฟล์บน GitHub แล้วก็ตาม
 // ทำงานทุกครั้งที่เปิดหน้า โดยไม่ต้องให้ใครกดล้างแคชเองอีกต่อไป
-const APP_VERSION = 'sst-build-20261218-54';
+const APP_VERSION = 'sst-build-20261218-55';
 (function checkForUpdate(){
   try{
     fetch(location.pathname + '?_cachebust=' + Date.now(), {cache:'no-store'})
@@ -3063,7 +3063,7 @@ function renderTab4(){
           return `<tr${d.cancelled?' style="opacity:.6"':''}>
             <td><b>${escapeHtml(d.no||'-')}</b>${d.cancelled?` <span class="badge badge-unpaid" style="font-size:10px">ยกเลิก</span>`:(rem<=0.001?` <span class="badge badge-status-cleared" style="font-size:10px">ใช้หมดแล้ว</span>`:'')}${d.note?`<br><span class="helper-text" style="margin:0">${escapeHtml(d.note)}</span>`:''}${d.cancelled&&d.cancelReason?`<br><span class="helper-text" style="margin:0">เหตุผล: ${escapeHtml(d.cancelReason)}</span>`:''}</td>
             <td>${escapeHtml(d.customerName||'')}</td>
-            <td>${fmtDate(d.date)}</td><td>${mlabel}${d.bank?` · ${escapeHtml(d.bank)}`:''}${d.slipUrl?`<br><span class="no-print">${slipUrlList(d.slipUrl).map((u,i,arr)=>`<a href="${escapeHtml(u)}" target="_blank" title="เปิดดูใบโอน">📎 ใบโอน${arr.length>1?' '+(i+1):''}</a>`).join(' ')}</span>`:''}${d.checkId?`<br><span class="no-print helper-text" style="margin:0">🧾 เข้าหน้าเช็คแล้ว</span>`:''}${d.branch?`<br><span class="helper-text" style="margin:0">${escapeHtml(d.branch)}</span>`:''}</td>
+            <td>${fmtDate(d.date)}</td><td>${mlabel}${d.bank?` · ${escapeHtml(d.bank)}`:''}${d.slipUrl?`<br><span class="no-print"><a href="#" onclick="viewDepSlips('${d.id}');return false">📎 ใบโอน${slipUrlList(d.slipUrl).length>1?' ('+slipUrlList(d.slipUrl).length+')':''}</a></span>`:''}${d.checkId?`<br><span class="no-print helper-text" style="margin:0">🧾 เข้าหน้าเช็คแล้ว</span>`:''}${d.branch?`<br><span class="helper-text" style="margin:0">${escapeHtml(d.branch)}</span>`:''}</td>
             <td style="text-align:right">${fmtMoney(d.amount)}</td>
             <td style="text-align:right">${fmtMoney(used)}</td>
             <td style="text-align:right;font-weight:700">${fmtMoney(rem)}</td>
@@ -3090,10 +3090,45 @@ function depPayInfoHtml(d){
     if(c) parts.push('เช็คเลขที่ '+escapeHtml(c.checkNo||'-')+(c.checkDate?' ครบกำหนด '+fmtDate(c.checkDate):''));
   }
   let html = parts.join(' · ');
-  if(d.slipUrl) html += ' · ' + slipUrlList(d.slipUrl).map((u,i,arr)=>`<a href="${escapeHtml(u)}" target="_blank" onclick="event.stopPropagation()">📎 ดูใบโอน${arr.length>1?' '+(i+1):''}</a>`).join(' ');
+  if(d.slipUrl) html += ` · <a href="#" onclick="viewDepSlips('${d.id}');return false" style="font-weight:700">📎 ดูใบโอน${slipUrlList(d.slipUrl).length>1?' ('+slipUrlList(d.slipUrl).length+' รูป)':''}</a>`;
   else if(d.method==='transfer') html += ' · <span style="color:var(--red)">ยังไม่มีรูปใบโอน</span>';
   if(d.enteredBy) html += ' · บัญชีบันทึก: '+escapeHtml(d.enteredBy);
   return html;
+}
+
+// ดูรูปใบโอนของมัดจำในแอป (ดึงผ่าน Apps Script — พนักงานไม่ต้องมีสิทธิ์เข้า Drive)
+window.__slipImgCache = window.__slipImgCache || {};
+async function fetchSlipImage(url){
+  if(window.__slipImgCache[url]) return window.__slipImgCache[url];
+  if(!APPS_SCRIPT_URL) throw new Error('ยังไม่ได้เชื่อมต่อ Google Sheets/Drive');
+  const res = await fetch(APPS_SCRIPT_URL, { method:'POST', body: JSON.stringify({ action:'getSlipImage', data:{ url } }) });
+  const json = await res.json();
+  if(!json || !json.ok) throw new Error((json && json.error) || 'โหลดรูปไม่สำเร็จ');
+  const src = 'data:'+(json.mime||'image/jpeg')+';base64,'+json.base64;
+  window.__slipImgCache[url] = src;
+  return src;
+}
+async function viewDepSlips(depId){
+  const d = DB.deposits.find(x=>x.id===depId); if(!d) return;
+  const urls = slipUrlList(d.slipUrl);
+  if(!urls.length){ toast('มัดจำนี้ยังไม่มีรูปใบโอน', true); return; }
+  openModal(`
+    <div class="modal-header"><div class="modal-title">📎 ใบโอนมัดจำ ${escapeHtml(d.no||'')}</div><button class="modal-close" onclick="closeModal()">✕</button></div>
+    <div class="modal-body">
+      <div class="helper-text" style="margin:0 0 10px">${escapeHtml(d.customerName||'')} · ยอด ฿${fmtMoney(d.amount)} · ${depMethodLabel(d.method)}${d.bank?' · '+escapeHtml(d.bank):''} · รับเมื่อ ${fmtDate(d.date)}</div>
+      <div id="slipViewBox">${urls.map((u,i)=>`<div id="slipView_${i}" style="margin-bottom:14px;text-align:center"><div class="helper-text">กำลังโหลดรูปที่ ${i+1}...</div></div>`).join('')}</div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-outline" onclick="closeModal()">ปิด</button></div>`);
+  urls.forEach(async function(u, i){
+    try{
+      const src = await fetchSlipImage(u);
+      const el = document.getElementById('slipView_'+i); if(!el) return;
+      el.innerHTML = `<img src="${src}" style="max-width:100%;border-radius:10px;border:1px solid var(--border)">${urls.length>1?`<div class="helper-text">รูปที่ ${i+1}</div>`:''}`;
+    }catch(e){
+      const el = document.getElementById('slipView_'+i); if(!el) return;
+      el.innerHTML = `<div class="helper-text" style="color:var(--red)">โหลดรูปที่ ${i+1} ไม่สำเร็จ: ${escapeHtml(e.message||String(e))}</div>${canManageDeposits()?`<a href="${escapeHtml(u)}" target="_blank">เปิดใน Drive ↗</a>`:''}`;
+    }
+  });
 }
 function depMethodLabel(m){ const x = DEP_METHODS.find(k=>k.id===m); return x ? x.icon+' '+x.label : '-'; }
 function openDepositForm(id){
